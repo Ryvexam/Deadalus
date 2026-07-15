@@ -1,0 +1,6497 @@
+import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Editor, { type OnMount } from "@monaco-editor/react";
+import { Icon } from "@iconify/react";
+import { Wrench } from "lucide-react";
+import { api } from "../lib/ipc";
+import { canonicalToolName } from "../lib/tools";
+import { Markdown } from "./chat/Markdown";
+import { DaedalusMark } from "./DaedalusMark";
+import {
+  MODELS,
+  PROVIDERS,
+  THINKING_LEVELS,
+  availableModelsForProviders,
+  modelIdFromRef,
+  modelRefFromId,
+  modelRefWithThinking,
+  sanitizeOpenRouterName,
+  thinkingFromRef,
+  type ModelEntry,
+  type ModelId,
+} from "../lib/models";
+import type {
+  AnthropicProviderStatus,
+  GoogleProviderStatus,
+  ImageProvider,
+  InstalledSkill,
+  KimiProviderStatus,
+  MimoProviderStatus,
+  McpAuthConfig,
+  McpEnvVar,
+  McpHeader,
+  McpOAuthStatus,
+  McpRegistryAuthHeader,
+  McpRegistryEntry,
+  McpServerConfig,
+  McpServerProbe,
+  McpSettings,
+  OpenAiProviderStatus,
+  OpenAiCompatibleModelSearchResult,
+  OpenAiCompatibleProvider,
+  OpenRouterModel,
+  OpenRouterModelSearchResult,
+  OpenRouterProviderStatus,
+  SkillRegistryEntry,
+  SkillSettings,
+  SubAgentConfig,
+  SubAgentSettings,
+  ThinkingLevel,
+  ToolConfig,
+  ToolSettings,
+  UsageStatistics,
+  WebSearchProvider,
+} from "../types";
+
+const EMPTY_SETTINGS: McpSettings = { servers: [] };
+const FALLBACK_TOOL_SETTINGS: ToolSettings = {
+  tools: [],
+  planModePrompt: "",
+  defaultPlanModePrompt: "",
+  imageProvider: "gptImage2",
+  openaiImageUseSubscription: false,
+  openaiImageApiKey: "",
+  nanoBananaApiKey: "",
+  webSearchProvider: "classic",
+  linkupApiKey: "",
+};
+const PROVIDERS_CHANGED_EVENT = "daedalus:providers-changed";
+const TOOL_SETTINGS_CHANGED_EVENT = "daedalus:tool-settings-changed";
+const USAGE_CHANGED_EVENT = "daedalus:usage-changed";
+
+type Props = {
+  workspacePath: string;
+};
+
+type Section =
+  | "about"
+  | "providers"
+  | "tools"
+  | "mcp"
+  | "skills"
+  | "subagents"
+  | "statistics";
+
+export function SettingsPane({ workspacePath }: Props) {
+  const [section, setSection] = useState<Section>("about");
+  const [settings, setSettings] = useState<McpSettings>(EMPTY_SETTINGS);
+  const [savedJson, setSavedJson] = useState("");
+  const [jsonText, setJsonText] = useState("");
+  const [selectedServerId, setSelectedServerId] = useState<string | null>(null);
+  const [mcpAdvancedOpen, setMcpAdvancedOpen] = useState(false);
+  const [mcpRegistryOpen, setMcpRegistryOpen] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [status, setStatus] = useState<string | null>(null);
+  const [parseError, setParseError] = useState<string | null>(null);
+  const [probes, setProbes] = useState<McpServerProbe[]>([]);
+  // Last known successful tool count per server id. We keep it across toggles
+  // so that disabling a server doesn't make us forget how many tools it had.
+  const [knownToolCounts, setKnownToolCounts] = useState<Record<string, number>>({});
+
+  const [probing, setProbing] = useState(false);
+
+  // Per-server MCP OAuth status, keyed by server id. Populated lazily as the
+  // user connects/disconnects URL-based servers. `oauthBusyId` marks the
+  // server with an in-flight start/disconnect request so its buttons disable.
+  const [oauthStatuses, setOauthStatuses] = useState<
+    Record<string, McpOAuthStatus>
+  >({});
+  const [oauthBusyId, setOauthBusyId] = useState<string | null>(null);
+
+  const [skills, setSkills] = useState<InstalledSkill[] | null>(null);
+  const [skillsLoading, setSkillsLoading] = useState(false);
+  const [skillsSaving, setSkillsSaving] = useState(false);
+  const [skillsDeleting, setSkillsDeleting] = useState(false);
+  const [skillsError, setSkillsError] = useState<string | null>(null);
+  const [skillsStatus, setSkillsStatus] = useState<string | null>(null);
+  const [savedSkillsJson, setSavedSkillsJson] = useState("");
+  const [selectedSkillName, setSelectedSkillName] = useState<string | null>(null);
+  const [skillFilter, setSkillFilter] = useState("");
+  const [skillsRegistryOpen, setSkillsRegistryOpen] = useState(false);
+  const [skillGenOpen, setSkillGenOpen] = useState(false);
+  const [skillGenerating, setSkillGenerating] = useState(false);
+
+  const [subAgentSettings, setSubAgentSettings] = useState<SubAgentSettings>({
+    agents: [],
+  });
+  const [savedSubAgentJson, setSavedSubAgentJson] = useState("");
+  const [subAgentsLoading, setSubAgentsLoading] = useState(false);
+  const [subAgentsSaving, setSubAgentsSaving] = useState(false);
+  const [subAgentsStatus, setSubAgentsStatus] = useState<string | null>(null);
+  const [selectedSubAgentId, setSelectedSubAgentId] = useState<string | null>(null);
+
+  const [toolSettings, setToolSettings] = useState<ToolSettings | null>(null);
+  const [savedToolSettingsJson, setSavedToolSettingsJson] = useState("");
+  const [toolsLoading, setToolsLoading] = useState(false);
+  const [toolsSaving, setToolsSaving] = useState(false);
+  const [toolsStatus, setToolsStatus] = useState<string | null>(null);
+
+  const [openAiStatus, setOpenAiStatus] = useState<OpenAiProviderStatus | null>(null);
+  const [anthropicStatus, setAnthropicStatus] = useState<AnthropicProviderStatus | null>(null);
+  const [googleStatus, setGoogleStatus] = useState<GoogleProviderStatus | null>(null);
+  const [kimiStatus, setKimiStatus] = useState<KimiProviderStatus | null>(null);
+  const [openRouterStatus, setOpenRouterStatus] = useState<OpenRouterProviderStatus | null>(null);
+  const [mimoStatus, setMimoStatus] = useState<MimoProviderStatus | null>(null);
+  const [openRouterModels, setOpenRouterModels] = useState<OpenRouterModel[]>([]);
+  const [openAiCompatibleProviders, setOpenAiCompatibleProviders] = useState<OpenAiCompatibleProvider[]>([]);
+  const [providersLoading, setProvidersLoading] = useState(false);
+  const [providersBusy, setProvidersBusy] = useState(false);
+  const [providersMessage, setProvidersMessage] = useState<string | null>(null);
+  const [configuredProviders, setConfiguredProviders] = useState<string[]>([]);
+  const [usageStats, setUsageStats] = useState<UsageStatistics | null>(null);
+  const [usageStatsLoading, setUsageStatsLoading] = useState(false);
+  const [usageStatsError, setUsageStatsError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setToolSettings(null);
+    setSavedToolSettingsJson("");
+    setToolsStatus(null);
+    setSkills(null);
+    setSavedSkillsJson("");
+    setSkillsStatus(null);
+    setSkillsError(null);
+    setSelectedSkillName(null);
+  }, [workspacePath]);
+
+  const loadUsageStats = useCallback(async () => {
+    setUsageStatsLoading(true);
+    setUsageStatsError(null);
+    try {
+      setUsageStats(await api.usageStatistics(workspacePath));
+    } catch (err) {
+      setUsageStatsError(String(err));
+    } finally {
+      setUsageStatsLoading(false);
+    }
+  }, [workspacePath]);
+
+  useEffect(() => {
+    if (section === "statistics" && usageStats === null && !usageStatsLoading) {
+      void loadUsageStats();
+    }
+  }, [loadUsageStats, section, usageStats, usageStatsLoading]);
+
+  useEffect(() => {
+    const handler = () => {
+      if (section === "statistics") {
+        void loadUsageStats();
+        return;
+      }
+      setUsageStats(null);
+    };
+    window.addEventListener(USAGE_CHANGED_EVENT, handler);
+    return () => window.removeEventListener(USAGE_CHANGED_EVENT, handler);
+  }, [loadUsageStats, section]);
+
+  // Outside callers (e.g. the composer's "Connect a provider" CTA) can jump
+  // straight to a specific section by dispatching this window event. We
+  // listen unconditionally so it works whether or not the pane has been
+  // opened before.
+  useEffect(() => {
+    const handler = (event: Event) => {
+      const detail = (event as CustomEvent<{ section?: Section }>).detail;
+      if (detail?.section) setSection(detail.section);
+    };
+    window.addEventListener("daedalus:open-settings-section", handler);
+    return () =>
+      window.removeEventListener("daedalus:open-settings-section", handler);
+  }, []);
+
+  // ---- MCP load ---------------------------------------------------------
+  useEffect(() => {
+    let disposed = false;
+    setLoading(true);
+    setProbing(true);
+    (async () => {
+      try {
+        const loaded = await api.listMcpSettings();
+        if (disposed) return;
+        const normalized = normalizeSettings(loaded);
+        const nextJson = settingsToJson(normalized);
+        setSettings(normalized);
+        setSavedJson(nextJson);
+        setJsonText(nextJson);
+        setSelectedServerId(normalized.servers[0]?.id ?? null);
+        setLoading(false);
+
+        if (normalized.servers.some((server) => server.enabled)) {
+          const nextProbes = await api.probeMcpTools();
+          if (disposed) return;
+          setProbes(nextProbes);
+          const failures = nextProbes.filter(
+            (probe) => probe.enabled && !probe.ok,
+          ).length;
+          if (failures) {
+            setStatus(`${failures} server${failures === 1 ? "" : "s"} failed`);
+          }
+        }
+      } catch (err) {
+        if (!disposed) setStatus(String(err));
+      } finally {
+        if (!disposed) {
+          setLoading(false);
+          setProbing(false);
+        }
+      }
+    })();
+    return () => {
+      disposed = true;
+    };
+  }, []);
+
+  // Remember the latest successful tool count per server so we can keep
+  // displaying a count (in a disabled tone) even after the server is toggled
+  // off and the probe stops reflecting it.
+  useEffect(() => {
+    if (probes.length === 0) return;
+    setKnownToolCounts((current) => {
+      let changed = false;
+      const next = { ...current };
+      for (const probe of probes) {
+        if (probe.enabled && probe.ok) {
+          const count = probe.tools.length;
+          if (next[probe.serverId] !== count) {
+            next[probe.serverId] = count;
+            changed = true;
+          }
+        }
+      }
+      return changed ? next : current;
+    });
+  }, [probes]);
+
+  // Re-parse on every JSON edit so cards reflect the latest text.
+  useEffect(() => {
+    try {
+      const parsed = parseMcpJson(jsonText);
+      setSettings(parsed);
+      setParseError(null);
+      setSelectedServerId((current) => {
+        if (current && parsed.servers.some((server) => server.id === current)) {
+          return current;
+        }
+        return parsed.servers[0]?.id ?? null;
+      });
+    } catch (err) {
+      setParseError(err instanceof Error ? err.message : String(err));
+    }
+  }, [jsonText]);
+
+  const dirty = jsonText !== savedJson;
+  const selectedServer =
+    settings.servers.find((server) => server.id === selectedServerId) ?? null;
+  const selectedProbe =
+    probes.find((probe) => probe.serverId === selectedServerId) ?? null;
+
+  // ---- Tools load ------------------------------------------------------
+  const loadToolSettings = useCallback(async () => {
+    setToolsLoading(true);
+    setToolsStatus(null);
+    try {
+      const loaded = normalizeToolSettings(await api.listToolSettings(workspacePath));
+      setToolSettings(loaded);
+      setSavedToolSettingsJson(toolSettingsFingerprint(loaded));
+    } catch (err) {
+      setToolsStatus(err instanceof Error ? err.message : String(err));
+      const fallback = normalizeToolSettings(FALLBACK_TOOL_SETTINGS);
+      setToolSettings(fallback);
+      setSavedToolSettingsJson(toolSettingsFingerprint(fallback));
+    } finally {
+      setToolsLoading(false);
+    }
+  }, [workspacePath]);
+
+  useEffect(() => {
+    if (toolSettings !== null) return;
+    void loadToolSettings();
+  }, [toolSettings, loadToolSettings]);
+
+  const toolsDirty =
+    toolSettings !== null &&
+    toolSettingsFingerprint(toolSettings) !== savedToolSettingsJson;
+
+  const saveToolSettings = useCallback(async () => {
+    if (!toolSettings) return;
+    setToolsSaving(true);
+    setToolsStatus(null);
+    try {
+      const saved = normalizeToolSettings(
+        await api.saveToolSettings(workspacePath, toolSettings),
+      );
+      setToolSettings(saved);
+      setSavedToolSettingsJson(toolSettingsFingerprint(saved));
+      setToolsStatus("Saved");
+      window.dispatchEvent(new CustomEvent(TOOL_SETTINGS_CHANGED_EVENT));
+    } catch (err) {
+      setToolsStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setToolsSaving(false);
+    }
+  }, [toolSettings, workspacePath]);
+
+  const updateTool = useCallback((name: string, patch: Partial<ToolConfig>) => {
+    setToolSettings((current) => {
+      if (!current) return current;
+      return {
+        ...current,
+        tools: current.tools.map((tool) =>
+          tool.name === name ? { ...tool, ...patch } : tool,
+        ),
+      };
+    });
+  }, []);
+
+  const updatePlanModePrompt = useCallback((planModePrompt: string) => {
+    setToolSettings((current) =>
+      current ? { ...current, planModePrompt } : current,
+    );
+  }, []);
+
+  const updateOpenAiImageApiKey = useCallback((openaiImageApiKey: string) => {
+    setToolSettings((current) =>
+      current ? { ...current, openaiImageApiKey } : current,
+    );
+  }, []);
+
+  const updateImageProvider = useCallback((imageProvider: ImageProvider) => {
+    setToolSettings((current) =>
+      current ? { ...current, imageProvider } : current,
+    );
+  }, []);
+
+  const updateOpenAiImageUseSubscription = useCallback((openaiImageUseSubscription: boolean) => {
+    setToolSettings((current) =>
+      current ? { ...current, openaiImageUseSubscription } : current,
+    );
+  }, []);
+
+  const updateNanoBananaApiKey = useCallback((nanoBananaApiKey: string) => {
+    setToolSettings((current) =>
+      current ? { ...current, nanoBananaApiKey } : current,
+    );
+  }, []);
+
+  const updateWebSearchProvider = useCallback((webSearchProvider: WebSearchProvider) => {
+    setToolSettings((current) =>
+      current ? { ...current, webSearchProvider } : current,
+    );
+  }, []);
+
+  const updateLinkupApiKey = useCallback((linkupApiKey: string) => {
+    setToolSettings((current) =>
+      current ? { ...current, linkupApiKey } : current,
+    );
+  }, []);
+
+  const loadConfiguredProviders = useCallback(async () => {
+    try {
+      const [providers, models, compatible] = await Promise.all([
+        api.listConfiguredModelProviders(),
+        api.listOpenRouterModels().catch(() => []),
+        api.listOpenAiCompatibleProviders().catch(() => []),
+      ]);
+      setConfiguredProviders(providers);
+      setOpenRouterModels(models);
+      setOpenAiCompatibleProviders(compatible);
+    } catch {
+      setConfiguredProviders([]);
+      setOpenRouterModels([]);
+      setOpenAiCompatibleProviders([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadConfiguredProviders();
+  }, [loadConfiguredProviders]);
+
+  const availableModels = useMemo(
+    () => availableModelsForProviders(configuredProviders, openRouterModels, openAiCompatibleProviders),
+    [configuredProviders, openRouterModels, openAiCompatibleProviders],
+  );
+
+  const loadOpenAiStatus = useCallback(async () => {
+    setProvidersLoading(true);
+    try {
+      const status = await api.getOpenAiProviderStatus();
+      setOpenAiStatus(status);
+      setProvidersMessage(status.error ?? null);
+      if (status.connectionState !== "connecting") {
+        void loadConfiguredProviders();
+        window.dispatchEvent(new CustomEvent(PROVIDERS_CHANGED_EVENT));
+      }
+    } catch (err) {
+      setProvidersMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProvidersLoading(false);
+    }
+  }, [loadConfiguredProviders]);
+
+  const loadAnthropicStatus = useCallback(async () => {
+    setProvidersLoading(true);
+    try {
+      const status = await api.getAnthropicProviderStatus();
+      setAnthropicStatus(status);
+      setProvidersMessage(status.error ?? null);
+      if (status.connectionState !== "connecting") {
+        void loadConfiguredProviders();
+        window.dispatchEvent(new CustomEvent(PROVIDERS_CHANGED_EVENT));
+      }
+    } catch (err) {
+      setProvidersMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProvidersLoading(false);
+    }
+  }, [loadConfiguredProviders]);
+
+  const loadGoogleStatus = useCallback(async () => {
+    setProvidersLoading(true);
+    try {
+      const status = await api.getGoogleProviderStatus();
+      setGoogleStatus(status);
+      setProvidersMessage(status.error ?? null);
+      if (status.connectionState !== "connecting") {
+        void loadConfiguredProviders();
+        window.dispatchEvent(new CustomEvent(PROVIDERS_CHANGED_EVENT));
+      }
+    } catch (err) {
+      setProvidersMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProvidersLoading(false);
+    }
+  }, [loadConfiguredProviders]);
+
+  const loadKimiStatus = useCallback(async () => {
+    setProvidersLoading(true);
+    try {
+      const status = await api.getKimiProviderStatus();
+      setKimiStatus(status);
+      setProvidersMessage(status.error ?? null);
+      if (status.connectionState !== "connecting") {
+        void loadConfiguredProviders();
+        window.dispatchEvent(new CustomEvent(PROVIDERS_CHANGED_EVENT));
+      }
+    } catch (err) {
+      setProvidersMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProvidersLoading(false);
+    }
+  }, [loadConfiguredProviders]);
+
+  const loadOpenRouterStatus = useCallback(async () => {
+    setProvidersLoading(true);
+    try {
+      const [status, models] = await Promise.all([
+        api.getOpenRouterProviderStatus(),
+        api.listOpenRouterModels(),
+      ]);
+      setOpenRouterStatus(status);
+      setOpenRouterModels(models);
+      setProvidersMessage(status.error ?? null);
+      void loadConfiguredProviders();
+      window.dispatchEvent(new CustomEvent(PROVIDERS_CHANGED_EVENT));
+    } catch (err) {
+      setProvidersMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProvidersLoading(false);
+    }
+  }, [loadConfiguredProviders]);
+
+  const loadMimoStatus = useCallback(async () => {
+    setProvidersLoading(true);
+    try {
+      const status = await api.getMimoProviderStatus();
+      setMimoStatus(status);
+      setProvidersMessage(status.error ?? null);
+      void loadConfiguredProviders();
+      window.dispatchEvent(new CustomEvent(PROVIDERS_CHANGED_EVENT));
+    } catch (err) {
+      setProvidersMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProvidersLoading(false);
+    }
+  }, [loadConfiguredProviders]);
+
+  useEffect(() => {
+    if (section !== "providers" && section !== "tools") return;
+    if (openAiStatus === null) void loadOpenAiStatus();
+    if (section !== "providers") return;
+    if (anthropicStatus === null) void loadAnthropicStatus();
+    if (googleStatus === null) void loadGoogleStatus();
+    if (kimiStatus === null) void loadKimiStatus();
+    if (openRouterStatus === null) void loadOpenRouterStatus();
+    if (mimoStatus === null) void loadMimoStatus();
+  }, [
+    section,
+    openAiStatus,
+    anthropicStatus,
+    googleStatus,
+    kimiStatus,
+    openRouterStatus,
+    mimoStatus,
+    loadOpenAiStatus,
+    loadAnthropicStatus,
+    loadGoogleStatus,
+    loadKimiStatus,
+    loadOpenRouterStatus,
+    loadMimoStatus,
+  ]);
+
+  useEffect(() => {
+    if (openAiStatus === null || openAiStatus.connected) return;
+    setToolSettings((current) => {
+      if (!current?.openaiImageUseSubscription) return current;
+      return { ...current, openaiImageUseSubscription: false };
+    });
+  }, [openAiStatus]);
+
+  useEffect(() => {
+    const openAiConnecting = openAiStatus?.connectionState === "connecting";
+    const anthropicConnecting = anthropicStatus?.connectionState === "connecting";
+    const googleConnecting = googleStatus?.connectionState === "connecting";
+    const kimiConnecting = kimiStatus?.connectionState === "connecting";
+    if (!openAiConnecting && !anthropicConnecting && !googleConnecting && !kimiConnecting) return;
+    const timer = window.setInterval(() => {
+      if (openAiConnecting) void loadOpenAiStatus();
+      if (anthropicConnecting) void loadAnthropicStatus();
+      if (googleConnecting) void loadGoogleStatus();
+      if (kimiConnecting) void loadKimiStatus();
+    }, 1200);
+    return () => window.clearInterval(timer);
+  }, [
+    openAiStatus?.connectionState,
+    anthropicStatus?.connectionState,
+    googleStatus?.connectionState,
+    kimiStatus?.connectionState,
+    loadOpenAiStatus,
+    loadAnthropicStatus,
+    loadGoogleStatus,
+    loadKimiStatus,
+  ]);
+
+  const connectOpenAi = useCallback(async () => {
+    setProvidersBusy(true);
+    setProvidersMessage(null);
+    try {
+      const login = await api.startOpenAiOAuthLogin();
+      const connecting: OpenAiProviderStatus = {
+        connected: false,
+        connectionState: "connecting",
+        loginId: login.loginId,
+      };
+      setOpenAiStatus(connecting);
+      await api.openExternalUrl(login.authUrl);
+      setProvidersMessage("Waiting for browser confirmation…");
+    } catch (err) {
+      setProvidersMessage(err instanceof Error ? err.message : String(err));
+      void loadOpenAiStatus();
+    } finally {
+      setProvidersBusy(false);
+    }
+  }, [loadOpenAiStatus]);
+
+  const cancelOpenAi = useCallback(async () => {
+    setProvidersBusy(true);
+    setProvidersMessage(null);
+    try {
+      setOpenAiStatus(await api.cancelOpenAiOAuthLogin());
+    } catch (err) {
+      setProvidersMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProvidersBusy(false);
+    }
+  }, []);
+
+  const disconnectOpenAi = useCallback(async () => {
+    setProvidersBusy(true);
+    setProvidersMessage(null);
+    try {
+      setOpenAiStatus(await api.disconnectOpenAiProvider());
+      setProvidersMessage("Disconnected");
+      void loadConfiguredProviders();
+      window.dispatchEvent(new CustomEvent(PROVIDERS_CHANGED_EVENT));
+    } catch (err) {
+      setProvidersMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProvidersBusy(false);
+    }
+  }, [loadConfiguredProviders]);
+
+  const connectAnthropic = useCallback(async () => {
+    setProvidersBusy(true);
+    setProvidersMessage(null);
+    try {
+      const login = await api.startAnthropicOAuthLogin();
+      const connecting: AnthropicProviderStatus = {
+        connected: false,
+        connectionState: "connecting",
+        loginId: login.loginId,
+      };
+      setAnthropicStatus(connecting);
+      await api.openExternalUrl(login.authUrl);
+      setProvidersMessage("Waiting for browser confirmation...");
+    } catch (err) {
+      setProvidersMessage(err instanceof Error ? err.message : String(err));
+      void loadAnthropicStatus();
+    } finally {
+      setProvidersBusy(false);
+    }
+  }, [loadAnthropicStatus]);
+
+  const cancelAnthropic = useCallback(async () => {
+    setProvidersBusy(true);
+    setProvidersMessage(null);
+    try {
+      setAnthropicStatus(await api.cancelAnthropicOAuthLogin());
+    } catch (err) {
+      setProvidersMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProvidersBusy(false);
+    }
+  }, []);
+
+  const disconnectAnthropic = useCallback(async () => {
+    setProvidersBusy(true);
+    setProvidersMessage(null);
+    try {
+      setAnthropicStatus(await api.disconnectAnthropicProvider());
+      setProvidersMessage("Disconnected");
+      void loadConfiguredProviders();
+      window.dispatchEvent(new CustomEvent(PROVIDERS_CHANGED_EVENT));
+    } catch (err) {
+      setProvidersMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProvidersBusy(false);
+    }
+  }, [loadConfiguredProviders]);
+
+  const connectGoogle = useCallback(async () => {
+    setProvidersBusy(true);
+    setProvidersMessage(null);
+    try {
+      const login = await api.startGoogleOAuthLogin();
+      const connecting: GoogleProviderStatus = {
+        connected: false,
+        connectionState: "connecting",
+        loginId: login.loginId,
+      };
+      setGoogleStatus(connecting);
+      await api.openExternalUrl(login.authUrl);
+      setProvidersMessage("Waiting for browser confirmation...");
+    } catch (err) {
+      setProvidersMessage(err instanceof Error ? err.message : String(err));
+      void loadGoogleStatus();
+    } finally {
+      setProvidersBusy(false);
+    }
+  }, [loadGoogleStatus]);
+
+  const cancelGoogle = useCallback(async () => {
+    setProvidersBusy(true);
+    setProvidersMessage(null);
+    try {
+      setGoogleStatus(await api.cancelGoogleOAuthLogin());
+    } catch (err) {
+      setProvidersMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProvidersBusy(false);
+    }
+  }, []);
+
+  const disconnectGoogle = useCallback(async () => {
+    setProvidersBusy(true);
+    setProvidersMessage(null);
+    try {
+      setGoogleStatus(await api.disconnectGoogleProvider());
+      setProvidersMessage("Disconnected");
+      void loadConfiguredProviders();
+      window.dispatchEvent(new CustomEvent(PROVIDERS_CHANGED_EVENT));
+    } catch (err) {
+      setProvidersMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProvidersBusy(false);
+    }
+  }, [loadConfiguredProviders]);
+
+  const connectKimi = useCallback(async () => {
+    setProvidersBusy(true);
+    setProvidersMessage(null);
+    try {
+      const login = await api.startKimiOAuthLogin();
+      const connecting: KimiProviderStatus = {
+        connected: false,
+        connectionState: "connecting",
+        loginId: login.loginId,
+      };
+      setKimiStatus(connecting);
+      await api.openExternalUrl(login.authUrl);
+      setProvidersMessage(`Waiting for browser confirmation (${login.userCode})...`);
+    } catch (err) {
+      setProvidersMessage(err instanceof Error ? err.message : String(err));
+      void loadKimiStatus();
+    } finally {
+      setProvidersBusy(false);
+    }
+  }, [loadKimiStatus]);
+
+  const cancelKimi = useCallback(async () => {
+    setProvidersBusy(true);
+    setProvidersMessage(null);
+    try {
+      setKimiStatus(await api.cancelKimiOAuthLogin());
+    } catch (err) {
+      setProvidersMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProvidersBusy(false);
+    }
+  }, []);
+
+  const disconnectKimi = useCallback(async () => {
+    setProvidersBusy(true);
+    setProvidersMessage(null);
+    try {
+      setKimiStatus(await api.disconnectKimiProvider());
+      setProvidersMessage("Disconnected");
+      void loadConfiguredProviders();
+      window.dispatchEvent(new CustomEvent(PROVIDERS_CHANGED_EVENT));
+    } catch (err) {
+      setProvidersMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProvidersBusy(false);
+    }
+  }, [loadConfiguredProviders]);
+
+  const disconnectOpenRouter = useCallback(async () => {
+    setProvidersBusy(true);
+    setProvidersMessage(null);
+    try {
+      setOpenRouterStatus(await api.disconnectOpenRouterProvider());
+      setProvidersMessage("Disconnected");
+      void loadConfiguredProviders();
+      window.dispatchEvent(new CustomEvent(PROVIDERS_CHANGED_EVENT));
+    } catch (err) {
+      setProvidersMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProvidersBusy(false);
+    }
+  }, [loadConfiguredProviders]);
+
+  const handleOpenRouterChanged = useCallback(() => {
+    void loadConfiguredProviders();
+    window.dispatchEvent(new CustomEvent(PROVIDERS_CHANGED_EVENT));
+  }, [loadConfiguredProviders]);
+
+  const disconnectMimo = useCallback(async () => {
+    setProvidersBusy(true);
+    setProvidersMessage(null);
+    try {
+      setMimoStatus(await api.disconnectMimoProvider());
+      setProvidersMessage("Disconnected");
+      void loadConfiguredProviders();
+      window.dispatchEvent(new CustomEvent(PROVIDERS_CHANGED_EVENT));
+    } catch (err) {
+      setProvidersMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProvidersBusy(false);
+    }
+  }, [loadConfiguredProviders]);
+
+  const saveAndDetect = useCallback(async () => {
+    setSaving(true);
+    setStatus(null);
+    try {
+      const parsed = parseMcpJson(jsonText);
+      const saved = await api.saveMcpSettings(parsed);
+      const normalized = normalizeSettings(saved);
+      const nextJson = settingsToJson(normalized);
+      setSettings(normalized);
+      setSavedJson(nextJson);
+      setJsonText(nextJson);
+      setParseError(null);
+
+      const nextProbes = await api.probeMcpTools();
+      setProbes(nextProbes);
+      const failures = nextProbes.filter((probe) => probe.enabled && !probe.ok).length;
+      if (failures) {
+        setStatus(`${failures} server${failures === 1 ? "" : "s"} failed`);
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setParseError(message);
+      setStatus(message);
+    } finally {
+      setSaving(false);
+    }
+  }, [jsonText]);
+
+  const toggleEnabled = useCallback(
+    async (id: string) => {
+      if (parseError || saving) return;
+      const next = normalizeSettings({
+        servers: settings.servers.map((server) =>
+          server.id === id ? { ...server, enabled: !server.enabled } : server,
+        ),
+      });
+      const optimisticJson = settingsToJson(next);
+      setSettings(next);
+      setJsonText(optimisticJson);
+      setSaving(true);
+      setStatus(null);
+      try {
+        const saved = normalizeSettings(await api.saveMcpSettings(next));
+        const nextJson = settingsToJson(saved);
+        setSettings(saved);
+        setSavedJson(nextJson);
+        setJsonText(nextJson);
+        setParseError(null);
+
+        const nextProbes = await api.probeMcpTools();
+        setProbes(nextProbes);
+        const failures = nextProbes.filter((probe) => probe.enabled && !probe.ok).length;
+        setStatus(
+          failures
+            ? `${failures} server${failures === 1 ? "" : "s"} failed`
+            : "Saved",
+        );
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        setParseError(message);
+        setStatus(message);
+      } finally {
+        setSaving(false);
+      }
+    },
+    [parseError, saving, settings],
+  );
+
+  const installRegistryServer = useCallback(
+    async (entry: McpRegistryEntry, headers: McpHeader[] = []) => {
+      const remoteUrl = entry.remoteUrl?.trim();
+      if (!remoteUrl) {
+        setStatus("Only remote registry servers can be added here for now");
+        return;
+      }
+      const existing = settings.servers.find(
+        (server) => server.url?.trim() === remoteUrl || server.name === entry.name,
+      );
+      if (existing) {
+        setSelectedServerId(existing.id);
+        setMcpAdvancedOpen(false);
+        setMcpRegistryOpen(false);
+        setStatus("Already added");
+        return;
+      }
+
+      const baseId = deterministicId(entry.name);
+      const server: McpServerConfig = {
+        id: uniqueMcpServerId(settings.servers, baseId),
+        name: entry.title || entry.name,
+        command: "",
+        url: remoteUrl,
+        args: [],
+        env: [],
+        headers,
+        auth: null,
+        cwd: null,
+        enabled: true,
+      };
+      const next = normalizeSettings({ servers: [...settings.servers, server] });
+      const optimisticJson = settingsToJson(next);
+      setSettings(next);
+      setJsonText(optimisticJson);
+      setSelectedServerId(server.id);
+      setMcpAdvancedOpen(false);
+      setMcpRegistryOpen(false);
+      setSaving(true);
+      setStatus("Adding MCP server…");
+      try {
+        const saved = normalizeSettings(await api.saveMcpSettings(next));
+        const nextJson = settingsToJson(saved);
+        setSettings(saved);
+        setSavedJson(nextJson);
+        setJsonText(nextJson);
+        setParseError(null);
+        setSelectedServerId(saved.servers.find((item) => item.url === remoteUrl)?.id ?? server.id);
+
+        const nextProbes = await api.probeMcpTools();
+        setProbes(nextProbes);
+        const probe = nextProbes.find((item) => item.serverId === server.id);
+        const failures = nextProbes.filter((item) => item.enabled && !item.ok).length;
+        setStatus(
+          probe?.ok
+            ? `Added · ${probe.tools.length} tool${probe.tools.length === 1 ? "" : "s"}`
+            : failures
+              ? "Added, but connection needs attention"
+              : "Added",
+        );
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        setStatus(message);
+      } finally {
+        setSaving(false);
+      }
+    },
+    [settings],
+  );
+
+  // ---- MCP OAuth --------------------------------------------------------
+  // Re-probe after auth changes so tool counts / errors reflect the new
+  // credentials. Kept dependency-free so the polling effect can rely on it.
+  const refreshProbes = useCallback(async () => {
+    setProbing(true);
+    try {
+      const nextProbes = await api.probeMcpTools();
+      setProbes(nextProbes);
+    } catch (err) {
+      setStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProbing(false);
+    }
+  }, []);
+
+  const connectMcpOAuth = useCallback(async (serverId: string) => {
+    setOauthBusyId(serverId);
+    try {
+      const login = await api.startMcpOAuthLogin(serverId);
+      setOauthStatuses((prev) => ({
+        ...prev,
+        [serverId]: {
+          connected: false,
+          connectionState: "connecting",
+          loginId: login.loginId,
+        },
+      }));
+      await api.openExternalUrl(login.authUrl);
+    } catch (err) {
+      setOauthStatuses((prev) => ({
+        ...prev,
+        [serverId]: {
+          connected: false,
+          connectionState: "error",
+          error: err instanceof Error ? err.message : String(err),
+        },
+      }));
+    } finally {
+      setOauthBusyId((current) => (current === serverId ? null : current));
+    }
+  }, []);
+
+  const cancelMcpOAuth = useCallback(async (serverId: string) => {
+    try {
+      const status = await api.cancelMcpOAuthLogin(serverId);
+      setOauthStatuses((prev) => ({ ...prev, [serverId]: status }));
+    } catch (err) {
+      setOauthStatuses((prev) => ({
+        ...prev,
+        [serverId]: {
+          connected: false,
+          connectionState: "error",
+          error: err instanceof Error ? err.message : String(err),
+        },
+      }));
+    }
+  }, []);
+
+  const disconnectMcpOAuth = useCallback(
+    async (serverId: string) => {
+      setOauthBusyId(serverId);
+      try {
+        const status = await api.disconnectMcpOAuth(serverId);
+        setOauthStatuses((prev) => ({ ...prev, [serverId]: status }));
+        await refreshProbes();
+      } catch (err) {
+        setOauthStatuses((prev) => ({
+          ...prev,
+          [serverId]: {
+            connected: false,
+            connectionState: "error",
+            error: err instanceof Error ? err.message : String(err),
+          },
+        }));
+      } finally {
+        setOauthBusyId((current) => (current === serverId ? null : current));
+      }
+    },
+    [refreshProbes],
+  );
+
+  // While any server is mid-login, poll its status. When it leaves the
+  // "connecting" state we refresh probes once so the catalog updates. The
+  // dependency is a stable key of connecting ids so the interval is not torn
+  // down on every status tick.
+  const connectingKey = useMemo(
+    () =>
+      Object.entries(oauthStatuses)
+        .filter(([, status]) => status.connectionState === "connecting")
+        .map(([id]) => id)
+        .sort()
+        .join(","),
+    [oauthStatuses],
+  );
+
+  useEffect(() => {
+    if (!connectingKey) return;
+    const ids = connectingKey.split(",");
+    const timer = window.setInterval(() => {
+      for (const id of ids) {
+        void (async () => {
+          try {
+            const status = await api.getMcpOAuthStatus(id);
+            setOauthStatuses((prev) => ({ ...prev, [id]: status }));
+            if (status.connectionState !== "connecting") {
+              void refreshProbes();
+            }
+          } catch (err) {
+            setOauthStatuses((prev) => ({
+              ...prev,
+              [id]: {
+                connected: false,
+                connectionState: "error",
+                error: err instanceof Error ? err.message : String(err),
+              },
+            }));
+          }
+        })();
+      }
+    }, 1300);
+    return () => window.clearInterval(timer);
+  }, [connectingKey, refreshProbes]);
+
+  // ---- Skills load ------------------------------------------------------
+  const loadSkills = useCallback(async () => {
+    setSkillsLoading(true);
+    setSkillsError(null);
+    setSkillsStatus(null);
+    try {
+      const list = await api.listInstalledSkills(workspacePath);
+      setSkills(list);
+      setSavedSkillsJson(skillsFingerprint(list));
+      setSelectedSkillName((current) => {
+        if (current && list.some((item) => item.name === current)) return current;
+        return list[0]?.name ?? null;
+      });
+    } catch (err) {
+      setSkillsError(err instanceof Error ? err.message : String(err));
+      setSkills([]);
+      setSavedSkillsJson(skillsFingerprint([]));
+    } finally {
+      setSkillsLoading(false);
+    }
+  }, [workspacePath]);
+
+  useEffect(() => {
+    if (skills !== null) return;
+    void loadSkills();
+  }, [skills, loadSkills]);
+
+  const loadSubAgents = useCallback(async () => {
+    setSubAgentsLoading(true);
+    setSubAgentsStatus(null);
+    try {
+      const loaded = normalizeSubAgentSettings(await api.listSubAgentSettings());
+      setSubAgentSettings(loaded);
+      setSavedSubAgentJson(subAgentSettingsFingerprint(loaded));
+      setSelectedSubAgentId((current) => {
+        if (current && loaded.agents.some((agent) => agent.id === current)) {
+          return current;
+        }
+        return loaded.agents[0]?.id ?? null;
+      });
+    } catch (err) {
+      setSubAgentsStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubAgentsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (savedSubAgentJson) return;
+    void loadSubAgents();
+  }, [savedSubAgentJson, loadSubAgents]);
+
+  const filteredSkills = useMemo(() => {
+    if (!skills) return [];
+    const needle = skillFilter.trim().toLowerCase();
+    if (!needle) return skills;
+    return skills.filter((skill) => {
+      if (skill.name.toLowerCase().includes(needle)) return true;
+      if (skill.description?.toLowerCase().includes(needle)) return true;
+      if (skill.rootLabel.toLowerCase().includes(needle)) return true;
+      return false;
+    });
+  }, [skills, skillFilter]);
+
+  const selectedSkill =
+    skills?.find((skill) => skill.name === selectedSkillName) ?? null;
+  const skillsDirty =
+    skills !== null && skillsFingerprint(skills) !== savedSkillsJson;
+
+  const toggleSkillEnabled = useCallback((name: string) => {
+    setSkills((current) => {
+      if (!current) return current;
+      return current.map((skill) =>
+        skill.name === name ? { ...skill, enabled: !skill.enabled } : skill,
+      );
+    });
+  }, []);
+
+  const saveSkills = useCallback(async () => {
+    if (!skills) return;
+    setSkillsSaving(true);
+    setSkillsError(null);
+    setSkillsStatus(null);
+    try {
+      const saved = await api.saveSkillSettings(workspacePath, settingsFromSkills(skills));
+      setSkills(saved);
+      setSavedSkillsJson(skillsFingerprint(saved));
+      setSelectedSkillName((current) => {
+        if (current && saved.some((skill) => skill.name === current)) return current;
+        return saved[0]?.name ?? null;
+      });
+      setSkillsStatus("Saved");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setSkillsError(message);
+      setSkillsStatus(message);
+    } finally {
+      setSkillsSaving(false);
+    }
+  }, [skills, workspacePath]);
+
+  const revealSkill = useCallback(async (skill: InstalledSkill) => {
+    setSkillsError(null);
+    setSkillsStatus(null);
+    try {
+      await api.revealAbsolutePath(skill.absolutePath);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setSkillsError(message);
+      setSkillsStatus(message);
+    }
+  }, []);
+
+  const deleteSkill = useCallback(
+    async (skill: InstalledSkill) => {
+      if (!skills) return;
+      const nextSkills = skills.filter(
+        (item) => item.absolutePath !== skill.absolutePath,
+      );
+      setSkillsDeleting(true);
+      setSkillsError(null);
+      setSkillsStatus(null);
+      try {
+        await api.deleteSkill(workspacePath, skill.absolutePath);
+        if (skillsDirty) {
+          setSkills(nextSkills);
+        } else {
+          const saved = await api.saveSkillSettings(
+            workspacePath,
+            settingsFromSkills(nextSkills),
+          );
+          setSkills(saved);
+          setSavedSkillsJson(skillsFingerprint(saved));
+        }
+        setSelectedSkillName((current) => {
+          if (current !== skill.name) return current;
+          return nextSkills[0]?.name ?? null;
+        });
+        setSkillsStatus("Deleted");
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        setSkillsError(message);
+        setSkillsStatus(message);
+      } finally {
+        setSkillsDeleting(false);
+      }
+    },
+    [skills, skillsDirty, workspacePath],
+  );
+
+  const createSkill = useCallback(async () => {
+    setSkillsSaving(true);
+    setSkillsError(null);
+    setSkillsStatus(null);
+    try {
+      const { name, skills: refreshed } = await api.createSkill(workspacePath);
+      setSkills(refreshed);
+      setSavedSkillsJson(skillsFingerprint(refreshed));
+      setSelectedSkillName(name);
+      setSkillFilter("");
+      setSkillsStatus("Created");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setSkillsError(message);
+      setSkillsStatus(message);
+    } finally {
+      setSkillsSaving(false);
+    }
+  }, [workspacePath]);
+
+  const generateSkill = useCallback(
+    async (description: string, orchestratorModel: string, executorModel: string) => {
+      setSkillGenerating(true);
+      setSkillsError(null);
+      setSkillsStatus(null);
+      try {
+        const { name, skills: refreshed } = await api.generateSkill(
+          workspacePath,
+          description,
+          orchestratorModel,
+          executorModel,
+        );
+        setSkills(refreshed);
+        setSavedSkillsJson(skillsFingerprint(refreshed));
+        setSelectedSkillName(name);
+        setSkillFilter("");
+        setSkillGenOpen(false);
+        setSkillsStatus("Created");
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        setSkillsError(message);
+        setSkillsStatus(message);
+      } finally {
+        setSkillGenerating(false);
+      }
+    },
+    [workspacePath],
+  );
+
+  const installRegistrySkill = useCallback(
+    async (entry: SkillRegistryEntry) => {
+      setSkillsSaving(true);
+      setSkillsError(null);
+      setSkillsStatus(null);
+      try {
+        const { name, skills: refreshed } = await api.installSkillFromRegistry(
+          workspacePath,
+          entry.name,
+          entry.downloadUrl,
+        );
+        setSkills(refreshed);
+        setSavedSkillsJson(skillsFingerprint(refreshed));
+        setSelectedSkillName(name);
+        setSkillFilter("");
+        setSkillsStatus("Installed");
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        setSkillsError(message);
+        setSkillsStatus(message);
+      } finally {
+        setSkillsSaving(false);
+      }
+    },
+    [workspacePath],
+  );
+
+  const saveSkillContent = useCallback(
+    async (skill: InstalledSkill, content: string) => {
+      setSkillsSaving(true);
+      setSkillsError(null);
+      setSkillsStatus(null);
+      try {
+        const { name, skills: refreshed } = await api.updateSkillContent(
+          workspacePath,
+          skill.absolutePath,
+          content,
+        );
+        const enabledByPath = new Map(
+          (skills ?? []).map((item) => [item.absolutePath, item.enabled]),
+        );
+        const merged = refreshed.map((item) => {
+          const enabled = enabledByPath.get(item.absolutePath);
+          return enabled === undefined ? item : { ...item, enabled };
+        });
+        const saved = await api.saveSkillSettings(
+          workspacePath,
+          settingsFromSkills(merged),
+        );
+        setSkills(saved);
+        setSavedSkillsJson(skillsFingerprint(saved));
+        setSelectedSkillName(
+          name || saved.find((item) => item.absolutePath === skill.absolutePath)?.name || skill.name,
+        );
+        setSkillFilter("");
+        setSkillsStatus("Saved");
+        return true;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        setSkillsError(message);
+        setSkillsStatus(message);
+        return false;
+      } finally {
+        setSkillsSaving(false);
+      }
+    },
+    [skills, workspacePath],
+  );
+
+  const selectedSubAgent =
+    subAgentSettings.agents.find((agent) => agent.id === selectedSubAgentId) ??
+    null;
+  const subAgentsDirty =
+    subAgentSettingsFingerprint(subAgentSettings) !== savedSubAgentJson;
+
+  const saveSubAgents = useCallback(async () => {
+    setSubAgentsSaving(true);
+    setSubAgentsStatus(null);
+    try {
+      const saved = normalizeSubAgentSettings(
+        await api.saveSubAgentSettings(subAgentSettings),
+      );
+      setSubAgentSettings(saved);
+      setSavedSubAgentJson(subAgentSettingsFingerprint(saved));
+      setSelectedSubAgentId((current) => {
+        if (current && saved.agents.some((agent) => agent.id === current)) {
+          return current;
+        }
+        return saved.agents[0]?.id ?? null;
+      });
+      setSubAgentsStatus("Saved");
+    } catch (err) {
+      setSubAgentsStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubAgentsSaving(false);
+    }
+  }, [subAgentSettings]);
+
+  const updateSubAgent = useCallback(
+    (id: string, patch: Partial<SubAgentConfig>) => {
+      setSubAgentSettings((current) => ({
+        agents: current.agents.map((agent) =>
+          agent.id === id ? { ...agent, ...patch } : agent,
+        ),
+      }));
+    },
+    [],
+  );
+
+  const addSubAgent = useCallback(() => {
+    const next = createSubAgent(
+      subAgentSettings.agents.length + 1,
+      availableModels,
+    );
+    setSubAgentSettings((current) => ({ agents: [...current.agents, next] }));
+    setSelectedSubAgentId(next.id);
+  }, [availableModels, subAgentSettings.agents.length]);
+
+  const deleteSubAgent = useCallback((id: string) => {
+    setSubAgentSettings((current) => {
+      const agents = current.agents.filter((agent) => agent.id !== id);
+      setSelectedSubAgentId((selected) => {
+        if (selected !== id) return selected;
+        return agents[0]?.id ?? null;
+      });
+      return { agents };
+    });
+  }, []);
+
+  const handleEditorMount: OnMount = useCallback((editor, monaco) => {
+    defineDaedalusCoolTheme(monaco);
+    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
+      void saveAndDetectRef.current();
+    });
+  }, []);
+
+  // Mutable ref so the Monaco command picks up the latest closure.
+  const saveAndDetectRef = useRef(saveAndDetect);
+  useEffect(() => {
+    saveAndDetectRef.current = saveAndDetect;
+  }, [saveAndDetect]);
+
+  return (
+    <div className="settings-pane">
+      <nav className="settings-pane__nav" aria-label="Settings sections">
+        <button
+          type="button"
+          className="settings-pane__nav-item"
+          data-active={section === "about" ? "true" : "false"}
+          onClick={() => setSection("about")}
+        >
+          <Icon
+            icon="solar:info-circle-linear"
+            width={15}
+            height={15}
+            className="settings-pane__nav-icon"
+          />
+          <span className="settings-pane__nav-label">About</span>
+          <span className="settings-pane__nav-count" />
+        </button>
+        <button
+          type="button"
+          className="settings-pane__nav-item"
+          data-active={section === "providers" ? "true" : "false"}
+          onClick={() => setSection("providers")}
+        >
+          <Icon
+            icon="solar:cloud-check-linear"
+            width={15}
+            height={15}
+            className="settings-pane__nav-icon"
+          />
+          <span className="settings-pane__nav-label">Providers</span>
+          <span className="settings-pane__nav-count">
+            {configuredProviders.length}
+          </span>
+        </button>
+        <button
+          type="button"
+          className="settings-pane__nav-item"
+          data-active={section === "tools" ? "true" : "false"}
+          onClick={() => setSection("tools")}
+        >
+          <WrenchIcon size={15} className="settings-pane__nav-icon" />
+          <span className="settings-pane__nav-label">Tools</span>
+          <span className="settings-pane__nav-count">
+            {toolSettings?.tools.length ?? "·"}
+          </span>
+        </button>
+        <button
+          type="button"
+          className="settings-pane__nav-item"
+          data-active={section === "mcp" ? "true" : "false"}
+          onClick={() => setSection("mcp")}
+        >
+          <Icon
+            icon="solar:server-square-cloud-linear"
+            width={15}
+            height={15}
+            className="settings-pane__nav-icon"
+          />
+          <span className="settings-pane__nav-label">MCP</span>
+          <span className="settings-pane__nav-count">{settings.servers.length}</span>
+        </button>
+        <button
+          type="button"
+          className="settings-pane__nav-item"
+          data-active={section === "skills" ? "true" : "false"}
+          onClick={() => setSection("skills")}
+        >
+          <Icon
+            icon="solar:magic-stick-3-linear"
+            width={15}
+            height={15}
+            className="settings-pane__nav-icon"
+          />
+          <span className="settings-pane__nav-label">Skills</span>
+          <span className="settings-pane__nav-count">{skills?.length ?? "·"}</span>
+        </button>
+        <button
+          type="button"
+          className="settings-pane__nav-item"
+          data-active={section === "statistics" ? "true" : "false"}
+          onClick={() => {
+            setSection("statistics");
+            void loadUsageStats();
+          }}
+        >
+          <Icon
+            icon="solar:chart-square-linear"
+            width={15}
+            height={15}
+            className="settings-pane__nav-icon"
+          />
+          <span className="settings-pane__nav-label">Statistics</span>
+          <span className="settings-pane__nav-count">
+            {usageStats ? formatCompactNumber(usageStats.totalTokens) : "·"}
+          </span>
+        </button>
+        <button
+          type="button"
+          className="settings-pane__nav-item"
+          data-active={section === "subagents" ? "true" : "false"}
+          onClick={() => setSection("subagents")}
+        >
+          <Icon
+            icon="solar:branching-paths-down-linear"
+            width={15}
+            height={15}
+            className="settings-pane__nav-icon"
+          />
+          <span className="settings-pane__nav-label">Agents</span>
+          <span className="settings-pane__nav-count">
+            {subAgentSettings.agents.length}
+          </span>
+        </button>
+      </nav>
+
+      <section className="settings-pane__main">
+        {section === "about" ? (
+          <AboutSection />
+        ) : section === "providers" ? (
+          <ProvidersSection
+            openAiStatus={openAiStatus}
+            anthropicStatus={anthropicStatus}
+            googleStatus={googleStatus}
+            kimiStatus={kimiStatus}
+            openRouterStatus={openRouterStatus}
+            mimoStatus={mimoStatus}
+            openRouterModels={openRouterModels}
+            openAiCompatibleProviders={openAiCompatibleProviders}
+            loading={providersLoading}
+            busy={providersBusy}
+            message={providersMessage}
+            onRefresh={() => {
+              void loadOpenAiStatus();
+              void loadAnthropicStatus();
+              void loadGoogleStatus();
+              void loadKimiStatus();
+              void loadOpenRouterStatus();
+              void loadMimoStatus();
+            }}
+            onConnect={() => void connectOpenAi()}
+            onCancel={() => void cancelOpenAi()}
+            onDisconnect={() => void disconnectOpenAi()}
+            onConnectAnthropic={() => void connectAnthropic()}
+            onCancelAnthropic={() => void cancelAnthropic()}
+            onDisconnectAnthropic={() => void disconnectAnthropic()}
+            onConnectGoogle={() => void connectGoogle()}
+            onCancelGoogle={() => void cancelGoogle()}
+            onDisconnectGoogle={() => void disconnectGoogle()}
+            onConnectKimi={() => void connectKimi()}
+            onCancelKimi={() => void cancelKimi()}
+            onDisconnectKimi={() => void disconnectKimi()}
+            onDisconnectOpenRouter={() => void disconnectOpenRouter()}
+            onOpenRouterStatusChange={setOpenRouterStatus}
+            onOpenRouterModelsChange={setOpenRouterModels}
+            onOpenRouterChanged={handleOpenRouterChanged}
+            onDisconnectMimo={() => void disconnectMimo()}
+            onMimoStatusChange={setMimoStatus}
+            onMimoChanged={handleOpenRouterChanged}
+            onOpenAiCompatibleProvidersChange={setOpenAiCompatibleProviders}
+          />
+        ) : section === "tools" ? (
+          <ToolsSection
+            settings={toolSettings}
+            loading={toolsLoading}
+            saving={toolsSaving}
+            dirty={toolsDirty}
+            status={toolsStatus}
+            onSave={() => void saveToolSettings()}
+            onUpdate={updateTool}
+            onPlanModePromptChange={updatePlanModePrompt}
+            onImageProviderChange={updateImageProvider}
+            onOpenAiImageUseSubscriptionChange={updateOpenAiImageUseSubscription}
+            onOpenAiImageApiKeyChange={updateOpenAiImageApiKey}
+            onNanoBananaApiKeyChange={updateNanoBananaApiKey}
+            onWebSearchProviderChange={updateWebSearchProvider}
+            onLinkupApiKeyChange={updateLinkupApiKey}
+            openAiStatus={openAiStatus}
+          />
+        ) : section === "mcp" ? (
+          <McpSection
+            loading={loading}
+            saving={saving}
+            probing={probing}
+            dirty={dirty}
+            status={status}
+            parseError={parseError}
+            jsonText={jsonText}
+            onJsonChange={(value) => setJsonText(value)}
+            onSave={() => void saveAndDetect()}
+            servers={settings.servers}
+            probes={probes}
+            onSelectServer={(id) => {
+              setSelectedServerId(id);
+              setMcpAdvancedOpen(false);
+              setMcpRegistryOpen(false);
+            }}
+            selectedServer={selectedServer}
+            advancedOpen={mcpAdvancedOpen}
+            onAdvancedOpenChange={setMcpAdvancedOpen}
+            registryOpen={mcpRegistryOpen}
+            onRegistryOpenChange={setMcpRegistryOpen}
+            onInstallRegistryServer={installRegistryServer}
+            selectedProbe={selectedProbe}
+            knownToolCounts={knownToolCounts}
+            onToggleEnabled={toggleEnabled}
+            oauthStatuses={oauthStatuses}
+            oauthBusyId={oauthBusyId}
+            onConnectOAuth={(id) => void connectMcpOAuth(id)}
+            onCancelOAuth={(id) => void cancelMcpOAuth(id)}
+            onDisconnectOAuth={(id) => void disconnectMcpOAuth(id)}
+            onMount={handleEditorMount}
+          />
+        ) : section === "skills" ? (
+          <SkillsSection
+            skills={filteredSkills}
+            allSkills={skills}
+            loading={skillsLoading}
+            saving={skillsSaving}
+            dirty={skillsDirty}
+            error={skillsError}
+            status={skillsStatus}
+            filter={skillFilter}
+            onFilterChange={setSkillFilter}
+            selectedSkill={selectedSkill}
+            deleting={skillsDeleting}
+            onSelectSkill={(name) => setSelectedSkillName(name)}
+            onRefresh={() => void loadSkills()}
+            onSave={() => void saveSkills()}
+            onCreate={() => void createSkill()}
+            onToggleSkill={toggleSkillEnabled}
+            onRevealSkill={(skill) => void revealSkill(skill)}
+            onDeleteSkill={(skill) => void deleteSkill(skill)}
+            onSaveSkillContent={saveSkillContent}
+            registryOpen={skillsRegistryOpen}
+            onRegistryOpenChange={setSkillsRegistryOpen}
+            onInstallRegistrySkill={(entry) => void installRegistrySkill(entry)}
+            availableModels={availableModels}
+            generateOpen={skillGenOpen}
+            onGenerateOpenChange={setSkillGenOpen}
+            generating={skillGenerating}
+            onGenerateSkill={(description, orchestrator, executor) =>
+              void generateSkill(description, orchestrator, executor)
+            }
+          />
+        ) : section === "statistics" ? (
+          <StatisticsSection
+            stats={usageStats}
+            loading={usageStatsLoading}
+            error={usageStatsError}
+            onRefresh={() => void loadUsageStats()}
+          />
+        ) : (
+          <SubAgentsSection
+            settings={subAgentSettings}
+            selectedAgent={selectedSubAgent}
+            loading={subAgentsLoading}
+            saving={subAgentsSaving}
+            dirty={subAgentsDirty}
+            status={subAgentsStatus}
+            availableModels={availableModels}
+            onSelect={setSelectedSubAgentId}
+            onAdd={addSubAgent}
+            onDelete={deleteSubAgent}
+            onSave={() => void saveSubAgents()}
+            onUpdate={updateSubAgent}
+          />
+        )}
+      </section>
+    </div>
+  );
+}
+
+// ---- About section -----------------------------------------------------
+
+function AboutSection() {
+  return (
+    <div className="settings-pane__body settings-pane__body--about">
+      <div className="settings-pane__about-hero">
+        <span className="settings-pane__about-mark" aria-hidden>
+          <DaedalusMark size={26} />
+        </span>
+        <div className="settings-pane__about-title">
+          <h1>Daedalus</h1>
+        </div>
+      </div>
+
+      <p className="settings-pane__about-line">
+        Daedalus is a flexible AI coding harness. You shape it: tweak the description of
+        every tool, turn the ones you don&apos;t need off, and the assistant only sees
+        what you keep.
+      </p>
+      <p className="settings-pane__about-line">
+        Run it minimal with a couple of tools, or unlock the full set : shell, search,
+        MCP, web, images, sub-agents. Multi-provider by default.
+      </p>
+
+      <div className="settings-pane__about-links">
+        <a
+          className="settings-pane__about-link"
+          href="https://discord.gg/MADQNHtZW"
+          target="_blank"
+          rel="noreferrer"
+        >
+          <Icon icon="simple-icons:discord" width={13} height={13} />
+          <span>Discord</span>
+        </a>
+        <a
+          className="settings-pane__about-link"
+          href="https://github.com/Paseru/daedalus"
+          target="_blank"
+          rel="noreferrer"
+        >
+          <Icon icon="simple-icons:github" width={13} height={13} />
+          <span>GitHub</span>
+        </a>
+      </div>
+    </div>
+  );
+}
+
+// ---- Statistics section ------------------------------------------------
+
+type StatisticsSectionProps = {
+  stats: UsageStatistics | null;
+  loading: boolean;
+  error: string | null;
+  onRefresh: () => void;
+};
+
+type UsageActivityMode = "daily" | "weekly" | "cumulative";
+
+type UsageActivityBucket = {
+  key: string;
+  label: string;
+  totalTokens: number;
+  inputTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  runs: number;
+};
+
+function StatisticsSection({
+  stats,
+  loading,
+  error,
+  onRefresh,
+}: StatisticsSectionProps) {
+  const [activityMode, setActivityMode] = useState<UsageActivityMode>("daily");
+  const activity = useMemo(
+    () => usageActivityBuckets(stats?.daily ?? [], activityMode),
+    [activityMode, stats],
+  );
+  const weeklyBars = useMemo(() => weeklyUsageBars(stats?.daily ?? []), [stats]);
+  const maxActivity = Math.max(...activity.map((bucket) => bucket.totalTokens), 1);
+  const maxWeekly = Math.max(...weeklyBars.map((bucket) => bucket.totalTokens), 1);
+  const activityLabels = activityAxisLabels();
+
+  // Cache hit/miss breakdown, mirroring provider dashboards (e.g. Mimo).
+  // `cacheReadTokens` are cache hits; the remaining input is the cache miss.
+  const cacheHit = stats?.cacheReadTokens ?? 0;
+  const cacheMiss = (stats?.inputTokens ?? 0) + (stats?.cacheCreationTokens ?? 0);
+  const totalInput = cacheHit + cacheMiss;
+  const cacheHitRate = totalInput > 0 ? cacheHit / totalInput : 0;
+  return (
+    <div className="settings-pane__body settings-pane__body--statistics">
+      <header className="settings-pane__header">
+        <div className="settings-pane__header-text">
+          <h1 className="settings-pane__title">Statistics</h1>
+          <p className="settings-pane__subtitle">
+            Token activity, model mix, and recurring tool usage for this workspace.
+          </p>
+        </div>
+        <div className="settings-pane__actions">
+          <button
+            type="button"
+            className="settings-pane__btn"
+            onClick={onRefresh}
+            disabled={loading}
+          >
+            <Icon icon="solar:refresh-linear" width={14} height={14} />
+            <span>{loading ? "Refreshing" : "Refresh"}</span>
+          </button>
+        </div>
+      </header>
+
+      {error ? <div className="settings-pane__status" data-tone="error">{error}</div> : null}
+
+      <div className="settings-pane__stats-strip">
+        <StatTile value={formatCompactNumber(stats?.totalTokens ?? 0)} label="Lifetime tokens" />
+        <StatTile value={formatCompactNumber(stats?.maxDailyTokens ?? 0)} label="Max daily tokens" />
+        <StatTile value={`${Math.round(cacheHitRate * 100)}%`} label="Cache hit rate" />
+        <StatTile value={formatDuration(stats?.longestTaskMs ?? null)} label="Longest task" />
+        <StatTile value={`${stats?.currentStreakDays ?? 0} days`} label="Current streak" />
+        <StatTile value={`${stats?.longestStreakDays ?? 0} days`} label="Longest streak" />
+      </div>
+
+      <section className="settings-pane__usage-activity">
+        <div className="settings-pane__usage-head">
+          <h2>Token activity</h2>
+          <div className="settings-pane__usage-tabs" role="tablist" aria-label="Token activity range">
+            {(["daily", "weekly", "cumulative"] as const).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                role="tab"
+                aria-selected={activityMode === mode}
+                data-active={activityMode === mode ? "true" : undefined}
+                onClick={() => setActivityMode(mode)}
+              >
+                {activityModeLabel(mode)}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="settings-pane__heatmap-scroll">
+          {activityMode === "weekly" ? (
+            <div className="settings-pane__weekly-bars" role="img" aria-label="Weekly token activity">
+              {weeklyBars.map((bucket) => (
+                <span
+                  key={bucket.key}
+                  className="settings-pane__weekly-bar"
+                  data-empty={bucket.totalTokens <= 0 ? "true" : undefined}
+                  style={{ "--bar-height": `${barHeight(bucket.totalTokens, maxWeekly)}%` } as CSSProperties}
+                  title={`${bucket.label} · ${formatNumber(bucket.totalTokens)} tokens · ${formatNumber(bucket.runs)} runs`}
+                />
+              ))}
+            </div>
+          ) : (
+            <div className="settings-pane__heatmap" role="img" aria-label={`${activityModeLabel(activityMode)} token activity`}>
+              {activity.map((bucket) => (
+                <span
+                  key={bucket.key}
+                  className="settings-pane__heatmap-cell"
+                  data-level={heatLevel(bucket.totalTokens, maxActivity)}
+                  title={`${bucket.label} · ${formatNumber(bucket.totalTokens)} tokens · ${formatNumber(bucket.runs)} runs`}
+                />
+              ))}
+            </div>
+          )}
+          <div className="settings-pane__heatmap-months" aria-hidden="true">
+            {activityLabels.map((label) => (
+              <span key={label}>{label}</span>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      <section className="settings-pane__token-breakdown">
+        <div className="settings-pane__usage-head">
+          <h2>Input token breakdown</h2>
+          <span className="settings-pane__breakdown-total">
+            {formatCompactNumber(totalInput)} input · {formatCompactNumber(stats?.outputTokens ?? 0)} output
+          </span>
+        </div>
+        <div
+          className="settings-pane__breakdown-bar"
+          role="img"
+          aria-label={`Cache hit ${Math.round(cacheHitRate * 100)} percent`}
+        >
+          <span
+            className="settings-pane__breakdown-seg settings-pane__breakdown-seg--hit"
+            style={{ width: `${totalInput > 0 ? (cacheHit / totalInput) * 100 : 0}%` }}
+          />
+          <span
+            className="settings-pane__breakdown-seg settings-pane__breakdown-seg--miss"
+            style={{ width: `${totalInput > 0 ? (cacheMiss / totalInput) * 100 : 0}%` }}
+          />
+        </div>
+        <div className="settings-pane__breakdown-legend">
+          <BreakdownLegend
+            tone="hit"
+            label="Input (Cache Hit)"
+            value={formatNumber(cacheHit)}
+            percent={totalInput > 0 ? cacheHit / totalInput : 0}
+          />
+          <BreakdownLegend
+            tone="miss"
+            label="Input (Cache Miss)"
+            value={formatNumber(cacheMiss)}
+            percent={totalInput > 0 ? cacheMiss / totalInput : 0}
+          />
+          <BreakdownLegend
+            tone="output"
+            label="Output"
+            value={formatNumber(stats?.outputTokens ?? 0)}
+          />
+        </div>
+      </section>
+
+      <div className="settings-pane__stats-columns">
+        <section className="settings-pane__stats-panel">
+          <h2>Activity statistics</h2>
+          <StatsRow label="Runs" value={formatNumber(stats?.runs ?? 0)} />
+          <StatsRow label="Input tokens" value={formatCompactNumber(stats?.inputTokens ?? 0)} />
+          <StatsRow label="Output tokens" value={formatCompactNumber(stats?.outputTokens ?? 0)} />
+          <StatsRow label="Reasoning tokens" value={formatCompactNumber(stats?.reasoningTokens ?? 0)} />
+          <StatsRow label="Input (Cache Hit)" value={formatCompactNumber(cacheHit)} />
+          <StatsRow label="Cache write" value={formatCompactNumber(stats?.cacheCreationTokens ?? 0)} />
+        </section>
+        <section className="settings-pane__stats-panel">
+          <h2>Most used models</h2>
+          {(stats?.models ?? []).length === 0 ? (
+            <p className="settings-pane__stats-empty">No token usage recorded yet.</p>
+          ) : (
+            stats!.models.slice(0, 6).map((model) => (
+              <StatsRow
+                key={`${model.provider}:${model.model}`}
+                label={`${model.provider}/${model.model}`}
+                value={`${formatCompactNumber(model.totalTokens)} · ${model.runs} runs`}
+              />
+            ))
+          )}
+        </section>
+      </div>
+
+      <section className="settings-pane__stats-panel settings-pane__stats-panel--wide">
+        <h2>Most used tools</h2>
+        {(stats?.tools ?? []).length === 0 ? (
+          <p className="settings-pane__stats-empty">No tool calls recorded yet.</p>
+        ) : (
+          <div className="settings-pane__tool-rank">
+            {stats!.tools.slice(0, 8).map((tool) => (
+              <div className="settings-pane__tool-rank-row" key={tool.name}>
+                <span className="settings-pane__tool-rank-icon">
+                  <Icon icon="solar:widget-5-linear" width={14} height={14} />
+                </span>
+                <span>{canonicalToolName(tool.name)}</span>
+                <strong>{tool.runs} runs</strong>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
+
+function StatTile({ value, label }: { value: string; label: string }) {
+  return (
+    <div className="settings-pane__stat-tile">
+      <strong>{value}</strong>
+      <span>{label}</span>
+    </div>
+  );
+}
+
+function StatsRow({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="settings-pane__stats-row">
+      <span>{label}</span>
+      <strong>{value}</strong>
+    </div>
+  );
+}
+
+function BreakdownLegend({
+  tone,
+  label,
+  value,
+  percent,
+}: {
+  tone: "hit" | "miss" | "output";
+  label: string;
+  value: string;
+  percent?: number;
+}) {
+  return (
+    <div className="settings-pane__breakdown-legend-row">
+      <span
+        className="settings-pane__breakdown-dot"
+        data-tone={tone}
+        aria-hidden
+      />
+      <span className="settings-pane__breakdown-legend-label">{label}</span>
+      <strong>{value}</strong>
+      {percent !== undefined ? (
+        <span className="settings-pane__breakdown-legend-pct">
+          {Math.round(percent * 100)}%
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
+// ---- Providers section -------------------------------------------------
+
+type ProvidersSectionProps = {
+  openAiStatus: OpenAiProviderStatus | null;
+  anthropicStatus: AnthropicProviderStatus | null;
+  googleStatus: GoogleProviderStatus | null;
+  kimiStatus: KimiProviderStatus | null;
+  openRouterStatus: OpenRouterProviderStatus | null;
+  mimoStatus: MimoProviderStatus | null;
+  openRouterModels: OpenRouterModel[];
+  openAiCompatibleProviders: OpenAiCompatibleProvider[];
+  loading: boolean;
+  busy: boolean;
+  message: string | null;
+  onRefresh: () => void;
+  onConnect: () => void;
+  onCancel: () => void;
+  onDisconnect: () => void;
+  onConnectAnthropic: () => void;
+  onCancelAnthropic: () => void;
+  onDisconnectAnthropic: () => void;
+  onConnectGoogle: () => void;
+  onCancelGoogle: () => void;
+  onDisconnectGoogle: () => void;
+  onConnectKimi: () => void;
+  onCancelKimi: () => void;
+  onDisconnectKimi: () => void;
+  onDisconnectOpenRouter: () => void;
+  onOpenRouterStatusChange: (status: OpenRouterProviderStatus) => void;
+  onOpenRouterModelsChange: (models: OpenRouterModel[]) => void;
+  onOpenRouterChanged: () => void;
+  onDisconnectMimo: () => void;
+  onMimoStatusChange: (status: MimoProviderStatus) => void;
+  onMimoChanged: () => void;
+  onOpenAiCompatibleProvidersChange: (providers: OpenAiCompatibleProvider[]) => void;
+};
+
+function ProvidersSection({
+  openAiStatus,
+  anthropicStatus,
+  googleStatus,
+  kimiStatus,
+  openRouterStatus,
+  mimoStatus,
+  openRouterModels,
+  openAiCompatibleProviders,
+  loading,
+  busy,
+  message,
+  onRefresh,
+  onConnect,
+  onCancel,
+  onDisconnect,
+  onConnectAnthropic,
+  onCancelAnthropic,
+  onDisconnectAnthropic,
+  onConnectGoogle,
+  onCancelGoogle,
+  onDisconnectGoogle,
+  onConnectKimi,
+  onCancelKimi,
+  onDisconnectKimi,
+  onDisconnectOpenRouter,
+  onOpenRouterStatusChange,
+  onOpenRouterModelsChange,
+  onOpenRouterChanged,
+  onDisconnectMimo,
+  onMimoStatusChange,
+  onMimoChanged,
+  onOpenAiCompatibleProvidersChange,
+}: ProvidersSectionProps) {
+  return (
+    <>
+      <header className="settings-pane__header">
+        <div className="settings-pane__header-text">
+          <h1 className="settings-pane__title">Providers</h1>
+          <p className="settings-pane__subtitle">
+            Connect model providers for Daedalus.
+          </p>
+        </div>
+        <div className="settings-pane__actions">
+          {message && (
+            <span
+              className="settings-pane__status"
+              data-tone={message === "Disconnected" ? "ok" : "pending"}
+            >
+              {message}
+            </span>
+          )}
+          <button
+            type="button"
+            className="settings-pane__btn"
+            onClick={onRefresh}
+            disabled={loading || busy}
+          >
+            <Icon icon="solar:refresh-linear" width={13} height={13} />
+            <span>{loading ? "Refreshing…" : "Refresh"}</span>
+          </button>
+        </div>
+      </header>
+
+      <div className="settings-pane__body settings-pane__body--providers">
+        <ProviderCard
+          name="Anthropic"
+          icon="simple-icons:anthropic"
+          description="Use OAuth to connect your Claude account for Anthropic models."
+          status={anthropicStatus}
+          connectedMeta={["Claude OAuth"]}
+          loading={loading}
+          busy={busy}
+          onConnect={onConnectAnthropic}
+          onCancel={onCancelAnthropic}
+          onDisconnect={onDisconnectAnthropic}
+        />
+        <ProviderCard
+          name="OpenAI"
+          icon="simple-icons:openai"
+          description="Use OAuth to connect your ChatGPT account for OpenAI models."
+          status={openAiStatus}
+          connectedMeta={[
+            openAiStatus?.email || "Signed in",
+            openAiStatus?.planType ?? null,
+          ]}
+          loading={loading}
+          busy={busy}
+          onConnect={onConnect}
+          onCancel={onCancel}
+          onDisconnect={onDisconnect}
+        />
+        <ProviderCard
+          name="Google"
+          icon="simple-icons:google"
+          description="Use OAuth to connect your Google account for Gemini models."
+          status={googleStatus}
+          connectedMeta={[
+            googleStatus?.email || "Signed in",
+            googleStatus?.userTier ?? null,
+            googleStatus?.projectId
+              ? `Project ${googleStatus.projectId}`
+              : null,
+          ]}
+          loading={loading}
+          busy={busy}
+          onConnect={onConnectGoogle}
+          onCancel={onCancelGoogle}
+          onDisconnect={onDisconnectGoogle}
+        />
+        <ProviderCard
+          name="Kimi"
+          icon="local:kimi"
+          description="Use OAuth to connect your Kimi account for Kimi K2.7 Code."
+          status={kimiStatus}
+          connectedMeta={["Kimi OAuth"]}
+          loading={loading}
+          busy={busy}
+          onConnect={onConnectKimi}
+          onCancel={onCancelKimi}
+          onDisconnect={onDisconnectKimi}
+        />
+        <OpenRouterProviderCard
+          status={openRouterStatus}
+          models={openRouterModels}
+          loading={loading}
+          busy={busy}
+          onDisconnect={onDisconnectOpenRouter}
+          onStatusChange={onOpenRouterStatusChange}
+          onModelsChange={onOpenRouterModelsChange}
+          onChanged={onOpenRouterChanged}
+        />
+        <MimoProviderCard
+          status={mimoStatus}
+          loading={loading}
+          busy={busy}
+          onDisconnect={onDisconnectMimo}
+          onStatusChange={onMimoStatusChange}
+          onChanged={onMimoChanged}
+        />
+        <OpenAiCompatibleProviderCard
+          providers={openAiCompatibleProviders}
+          busy={busy}
+          onProvidersChange={onOpenAiCompatibleProvidersChange}
+          onChanged={onOpenRouterChanged}
+        />
+      </div>
+    </>
+  );
+}
+
+type ProviderCardStatus =
+  | OpenAiProviderStatus
+  | AnthropicProviderStatus
+  | GoogleProviderStatus
+  | KimiProviderStatus
+  | null;
+
+type ProviderCardProps = {
+  name: string;
+  icon: string;
+  description: string;
+  status: ProviderCardStatus;
+  connectedMeta: (string | null | undefined)[];
+  loading: boolean;
+  busy: boolean;
+  onConnect: () => void;
+  onCancel: () => void;
+  onDisconnect: () => void;
+};
+
+function ProviderCard({
+  name,
+  icon,
+  description,
+  status,
+  connectedMeta,
+  loading,
+  busy,
+  onConnect,
+  onCancel,
+  onDisconnect,
+}: ProviderCardProps) {
+  const state = status?.connectionState ?? "disconnected";
+  const connected = Boolean(status?.connected);
+  const connecting = state === "connecting";
+  const error = state === "error" ? status?.error : null;
+  const statusLabel = connecting
+    ? "Connecting"
+    : connected
+      ? "Connected"
+      : state === "error"
+        ? "Needs attention"
+        : "Not connected";
+  const statusTone = connecting
+    ? "pending"
+    : connected
+      ? "ok"
+      : state === "error"
+        ? "error"
+        : "off";
+  const meta = connectedMeta.filter((item): item is string => Boolean(item));
+
+  return (
+    <section className="settings-pane__provider-card">
+      <div className="settings-pane__provider-main">
+        <div className="settings-pane__provider-mark" aria-hidden>
+          <Icon icon={icon} width={24} height={24} />
+        </div>
+        <div className="settings-pane__provider-copy">
+          <div className="settings-pane__provider-title-row">
+            <h2>{name}</h2>
+            <span className="settings-pane__chip" data-tone={statusTone}>
+              <span className="settings-pane__chip-dot" />
+              {statusLabel}
+            </span>
+          </div>
+          <p>{description}</p>
+          {connected && meta.length > 0 && (
+            <div className="settings-pane__provider-meta">
+              {meta.map((item) => (
+                <span key={item}>{item}</span>
+              ))}
+            </div>
+          )}
+          {error && <div className="settings-pane__provider-error">{error}</div>}
+        </div>
+      </div>
+      <div className="settings-pane__provider-actions">
+        {connecting ? (
+          <button
+            type="button"
+            className="settings-pane__btn"
+            onClick={onCancel}
+            disabled={busy}
+          >
+            <Icon icon="solar:close-circle-linear" width={13} height={13} />
+            <span>Cancel</span>
+          </button>
+        ) : connected ? (
+          <button
+            type="button"
+            className="settings-pane__btn"
+            onClick={onDisconnect}
+            disabled={busy}
+          >
+            <Icon icon="solar:logout-2-linear" width={13} height={13} />
+            <span>{busy ? "Disconnecting..." : "Disconnect"}</span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="settings-pane__btn"
+            data-primary="true"
+            onClick={onConnect}
+            disabled={loading || busy}
+          >
+            <Icon
+              icon={busy ? "solar:refresh-linear" : "solar:login-2-linear"}
+              width={13}
+              height={13}
+            />
+            <span>{busy ? "Opening..." : "Connect"}</span>
+          </button>
+        )}
+      </div>
+    </section>
+  );
+}
+
+type OpenRouterProviderCardProps = {
+  status: OpenRouterProviderStatus | null;
+  models: OpenRouterModel[];
+  loading: boolean;
+  busy: boolean;
+  onDisconnect: () => void;
+  onStatusChange: (status: OpenRouterProviderStatus) => void;
+  onModelsChange: (models: OpenRouterModel[]) => void;
+  onChanged: () => void;
+};
+
+function OpenRouterProviderCard({
+  status,
+  models,
+  loading,
+  busy,
+  onDisconnect,
+  onStatusChange,
+  onModelsChange,
+  onChanged,
+}: OpenRouterProviderCardProps) {
+  const [apiKey, setApiKey] = useState("");
+  const [revealed, setRevealed] = useState(false);
+  const [validating, setValidating] = useState(false);
+  const [validationError, setValidationError] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+  const [results, setResults] = useState<OpenRouterModelSearchResult[]>([]);
+  const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [mutatingModelId, setMutatingModelId] = useState<string | null>(null);
+  const validationSeq = useRef(0);
+  const searchSeq = useRef(0);
+
+  const displayStatus: OpenRouterProviderStatus = validating
+    ? {
+        connected: false,
+        connectionState: "connecting",
+        modelCount: models.length,
+      }
+    : status ?? {
+        connected: false,
+        connectionState: "disconnected",
+        modelCount: models.length,
+      };
+  const state = displayStatus.connectionState;
+  const connected = Boolean(displayStatus.connected);
+  const connecting = state === "connecting";
+  const error = validationError ?? (state === "error" ? displayStatus.error : null);
+  const statusLabel = connecting
+    ? "Connecting"
+    : connected
+      ? "Connected"
+      : state === "error"
+        ? "Needs attention"
+        : "Not connected";
+  const statusTone = connecting
+    ? "pending"
+    : connected
+      ? "ok"
+      : state === "error"
+        ? "error"
+        : "off";
+  const modelIds = useMemo(() => new Set(models.map((model) => model.id)), [models]);
+  const searchEnabled = connected && !validating;
+
+  useEffect(() => {
+    const key = apiKey.trim();
+    validationSeq.current += 1;
+    const seq = validationSeq.current;
+    setValidationError(null);
+    if (!key) {
+      setValidating(false);
+      return;
+    }
+    setValidating(true);
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const next = await api.validateOpenRouterApiKey(key);
+          if (validationSeq.current !== seq) return;
+          onStatusChange(next);
+          setApiKey("");
+          setValidationError(null);
+          onChanged();
+        } catch (err) {
+          if (validationSeq.current !== seq) return;
+          const message = err instanceof Error ? err.message : String(err);
+          setValidationError(message);
+          onStatusChange({
+            connected: false,
+            connectionState: "error",
+            modelCount: models.length,
+            error: message,
+          });
+        } finally {
+          if (validationSeq.current === seq) setValidating(false);
+        }
+      })();
+    }, 650);
+    return () => window.clearTimeout(timer);
+  }, [apiKey, models.length, onChanged, onStatusChange]);
+
+  useEffect(() => {
+    const trimmed = query.trim();
+    searchSeq.current += 1;
+    const seq = searchSeq.current;
+    setSearchError(null);
+    if (!trimmed || !searchEnabled) {
+      setSearching(false);
+      setResults([]);
+      return;
+    }
+    setSearching(true);
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const found = await api.searchOpenRouterModels(trimmed);
+          if (searchSeq.current !== seq) return;
+          setResults(found);
+        } catch (err) {
+          if (searchSeq.current !== seq) return;
+          const message = err instanceof Error ? err.message : String(err);
+          setSearchError(message);
+          setResults([]);
+          onStatusChange({
+            connected: false,
+            connectionState: "error",
+            modelCount: models.length,
+            error: message,
+          });
+        } finally {
+          if (searchSeq.current === seq) setSearching(false);
+        }
+      })();
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [models.length, onStatusChange, query, searchEnabled]);
+
+  const addModel = async (model: OpenRouterModelSearchResult) => {
+    setMutatingModelId(model.id);
+    setSearchError(null);
+    try {
+      const cleanName = sanitizeOpenRouterName(model.name) || model.id;
+      const next = await api.addOpenRouterModel({ ...model, name: cleanName });
+      onModelsChange(next);
+      onStatusChange({
+        ...(status ?? displayStatus),
+        connected: true,
+        connectionState: "connected",
+        modelCount: next.length,
+        error: null,
+      });
+      onChanged();
+      setQuery("");
+      setSearchError(null);
+    } catch (err) {
+      setSearchError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMutatingModelId(null);
+    }
+  };
+
+  const removeModel = async (id: string) => {
+    setMutatingModelId(id);
+    setSearchError(null);
+    try {
+      const next = await api.removeOpenRouterModel(id);
+      onModelsChange(next);
+      if (status) {
+        onStatusChange({ ...status, modelCount: next.length });
+      }
+      onChanged();
+    } catch (err) {
+      setSearchError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMutatingModelId(null);
+    }
+  };
+
+  return (
+    <section className="settings-pane__provider-card settings-pane__provider-card--openrouter">
+      <div className="settings-pane__provider-main">
+        <div className="settings-pane__provider-mark" aria-hidden>
+          <Icon icon="simple-icons:openrouter" width={24} height={24} />
+        </div>
+        <div className="settings-pane__provider-copy">
+          <div className="settings-pane__provider-title-row">
+            <h2>OpenRouter</h2>
+            <span className="settings-pane__chip" data-tone={statusTone}>
+              <span className="settings-pane__chip-dot" />
+              {statusLabel}
+            </span>
+          </div>
+          <p>Use any OpenRouter model with your own API key.</p>
+          {error && <div className="settings-pane__provider-error">{error}</div>}
+        </div>
+      </div>
+
+      <div className="settings-pane__provider-detail">
+        <label className="settings-pane__tool-credential">
+          <span className="settings-pane__tool-credential-label">API key</span>
+          <div className="settings-pane__tool-credential-field">
+            <input
+              type={revealed ? "text" : "password"}
+              value={apiKey}
+              placeholder={connected ? displayStatus.keyPreview ?? "Key saved" : "sk-or-..."}
+              onChange={(event) => setApiKey(event.target.value)}
+              autoComplete="off"
+              spellCheck={false}
+            />
+            <div className="settings-pane__tool-credential-actions">
+              <button
+                type="button"
+                className="settings-pane__icon-btn"
+                onClick={() => setRevealed((value) => !value)}
+                title={revealed ? "Hide key" : "Show key"}
+                aria-label={revealed ? "Hide key" : "Show key"}
+              >
+                <Icon
+                  icon={revealed ? "solar:eye-closed-linear" : "solar:eye-linear"}
+                  width={13}
+                  height={13}
+                />
+              </button>
+              {connected && (
+                <button
+                  type="button"
+                  className="settings-pane__icon-btn"
+                  onClick={onDisconnect}
+                  disabled={busy}
+                  title="Remove API key"
+                  aria-label="Remove API key"
+                >
+                  <Icon icon="solar:trash-bin-trash-linear" width={13} height={13} />
+                </button>
+              )}
+            </div>
+          </div>
+        </label>
+
+        <label className="settings-pane__tool-credential">
+          <span className="settings-pane__tool-credential-label">Search</span>
+          <div className="settings-pane__tool-credential-field">
+            <input
+              type="text"
+              value={query}
+              disabled={!searchEnabled}
+              placeholder={searchEnabled ? "Type a model name…" : "Save a valid key first"}
+              onChange={(event) => setQuery(event.target.value)}
+            />
+          </div>
+        </label>
+
+        {searchEnabled && query.trim() !== "" && (
+          <div className="settings-pane__openrouter-results" aria-live="polite">
+            {searching ? (
+              <div className="settings-pane__openrouter-hint">Searching…</div>
+            ) : searchError ? (
+              <div className="settings-pane__provider-error">{searchError}</div>
+            ) : results.length === 0 ? (
+              <div className="settings-pane__openrouter-hint">No matching model.</div>
+            ) : (
+              results.map((model) => {
+                const added = modelIds.has(model.id);
+                const label = sanitizeOpenRouterName(model.name) || model.id;
+                return (
+                  <div key={model.id} className="settings-pane__openrouter-row">
+                    <span title={model.id}>{label}</span>
+                    {added ? (
+                      <span className="settings-pane__openrouter-added">Added</span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="settings-pane__btn"
+                        onClick={() => void addModel(model)}
+                        disabled={mutatingModelId === model.id}
+                      >
+                        <Icon icon="solar:add-circle-linear" width={13} height={13} />
+                        <span>{mutatingModelId === model.id ? "Adding…" : "Add"}</span>
+                      </button>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+        )}
+
+        {models.length > 0 && (
+          <div className="settings-pane__openrouter-list">
+            {models.map((model) => {
+              const label = sanitizeOpenRouterName(model.name) || model.id;
+              return (
+                <div key={model.id} className="settings-pane__openrouter-row">
+                  <span title={model.id}>{label}</span>
+                  <button
+                    type="button"
+                    className="settings-pane__icon-btn"
+                    onClick={() => void removeModel(model.id)}
+                    disabled={mutatingModelId === model.id}
+                    title="Remove model"
+                    aria-label={`Remove ${label}`}
+                  >
+                    <Icon icon="solar:trash-bin-trash-linear" width={13} height={13} />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
+type MimoProviderCardProps = {
+  status: MimoProviderStatus | null;
+  loading: boolean;
+  busy: boolean;
+  onDisconnect: () => void;
+  onStatusChange: (status: MimoProviderStatus) => void;
+  onChanged: () => void;
+};
+
+const MIMO_MODELS: { id: string; label: string }[] = [
+  { id: "mimo-v2.5-pro", label: "MiMo V2.5 Pro" },
+  { id: "mimo-v2.5", label: "MiMo V2.5" },
+];
+
+function MimoProviderCard({
+  status,
+  busy,
+  onDisconnect,
+  onStatusChange,
+  onChanged,
+}: MimoProviderCardProps) {
+  const [apiKey, setApiKey] = useState("");
+  const [revealed, setRevealed] = useState(false);
+  const [validating, setValidating] = useState(false);
+  const [validationError, setValidationError] = useState<string | null>(null);
+  const validationSeq = useRef(0);
+
+  const displayStatus: MimoProviderStatus = validating
+    ? { connected: false, connectionState: "connecting", modelCount: MIMO_MODELS.length }
+    : status ?? {
+        connected: false,
+        connectionState: "disconnected",
+        modelCount: MIMO_MODELS.length,
+      };
+  const state = displayStatus.connectionState;
+  const connected = Boolean(displayStatus.connected);
+  const connecting = state === "connecting";
+  const error = validationError ?? (state === "error" ? displayStatus.error : null);
+  const statusLabel = connecting
+    ? "Connecting"
+    : connected
+      ? "Connected"
+      : state === "error"
+        ? "Needs attention"
+        : "Not connected";
+  const statusTone = connecting
+    ? "pending"
+    : connected
+      ? "ok"
+      : state === "error"
+        ? "error"
+        : "off";
+
+  useEffect(() => {
+    const key = apiKey.trim();
+    validationSeq.current += 1;
+    const seq = validationSeq.current;
+    setValidationError(null);
+    if (!key) {
+      setValidating(false);
+      return;
+    }
+    setValidating(true);
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const next = await api.validateMimoApiKey(key);
+          if (validationSeq.current !== seq) return;
+          onStatusChange(next);
+          setApiKey("");
+          setValidationError(null);
+          onChanged();
+        } catch (err) {
+          if (validationSeq.current !== seq) return;
+          const message = err instanceof Error ? err.message : String(err);
+          setValidationError(message);
+          onStatusChange({
+            connected: false,
+            connectionState: "error",
+            modelCount: MIMO_MODELS.length,
+            error: message,
+          });
+        } finally {
+          if (validationSeq.current === seq) setValidating(false);
+        }
+      })();
+    }, 650);
+    return () => window.clearTimeout(timer);
+  }, [apiKey, onChanged, onStatusChange]);
+
+  return (
+    <section className="settings-pane__provider-card settings-pane__provider-card--openrouter">
+      <div className="settings-pane__provider-main">
+        <div className="settings-pane__provider-mark" aria-hidden>
+          <Icon icon="solar:server-square-linear" width={24} height={24} />
+        </div>
+        <div className="settings-pane__provider-copy">
+          <div className="settings-pane__provider-title-row">
+            <h2>Mimo</h2>
+            <span className="settings-pane__chip" data-tone={statusTone}>
+              <span className="settings-pane__chip-dot" />
+              {statusLabel}
+            </span>
+          </div>
+          <p>Use your Xiaomi MiMo Token Plan API key (tp-…) for MiMo models.</p>
+          {error && <div className="settings-pane__provider-error">{error}</div>}
+        </div>
+      </div>
+
+      <div className="settings-pane__provider-detail">
+        <label className="settings-pane__tool-credential">
+          <span className="settings-pane__tool-credential-label">API key</span>
+          <div className="settings-pane__tool-credential-field">
+            <input
+              type={revealed ? "text" : "password"}
+              value={apiKey}
+              placeholder={connected ? displayStatus.keyPreview ?? "Key saved" : "tp-..."}
+              onChange={(event) => setApiKey(event.target.value)}
+              autoComplete="off"
+              spellCheck={false}
+            />
+            <div className="settings-pane__tool-credential-actions">
+              <button
+                type="button"
+                className="settings-pane__icon-btn"
+                onClick={() => setRevealed((value) => !value)}
+                title={revealed ? "Hide key" : "Show key"}
+                aria-label={revealed ? "Hide key" : "Show key"}
+              >
+                <Icon
+                  icon={revealed ? "solar:eye-closed-linear" : "solar:eye-linear"}
+                  width={13}
+                  height={13}
+                />
+              </button>
+              {connected && (
+                <button
+                  type="button"
+                  className="settings-pane__icon-btn"
+                  onClick={onDisconnect}
+                  disabled={busy}
+                  title="Remove API key"
+                  aria-label="Remove API key"
+                >
+                  <Icon icon="solar:trash-bin-trash-linear" width={13} height={13} />
+                </button>
+              )}
+            </div>
+          </div>
+        </label>
+
+        <div className="settings-pane__openrouter-list">
+          {MIMO_MODELS.map((model) => (
+            <div key={model.id} className="settings-pane__openrouter-row">
+              <span title={model.id}>{model.label}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function formatNumber(value: number): string {
+  return new Intl.NumberFormat("en", { maximumFractionDigits: 0 }).format(
+    Number.isFinite(value) ? value : 0,
+  );
+}
+
+function formatCompactNumber(value: number): string {
+  const safe = Number.isFinite(value) ? Math.max(0, value) : 0;
+  if (safe >= 1_000_000_000) return `${(safe / 1_000_000_000).toFixed(1)}B`;
+  if (safe >= 1_000_000) return `${(safe / 1_000_000).toFixed(1)}M`;
+  if (safe >= 1_000) return `${(safe / 1_000).toFixed(1)}K`;
+  return formatNumber(safe);
+}
+
+function formatDuration(value: number | null): string {
+  if (!value || value <= 0) return "0 min";
+  const minutes = Math.round(value / 60_000);
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  const remainder = minutes % 60;
+  return remainder > 0 ? `${hours} h ${remainder} min` : `${hours} h`;
+}
+
+function formatDateLabel(day: string): string {
+  const date = new Date(`${day}T00:00:00`);
+  if (Number.isNaN(date.getTime())) return day;
+  return new Intl.DateTimeFormat("en", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  }).format(date);
+}
+
+function heatLevel(tokens: number, maxTokens: number): string {
+  if (tokens <= 0) return "0";
+  const ratio = tokens / Math.max(maxTokens, 1);
+  if (ratio >= 0.8) return "4";
+  if (ratio >= 0.45) return "3";
+  if (ratio >= 0.2) return "2";
+  return "1";
+}
+
+function activityModeLabel(mode: UsageActivityMode): string {
+  if (mode === "weekly") return "Weekly";
+  if (mode === "cumulative") return "Cumulative";
+  return "Daily";
+}
+
+function usageActivityBuckets(
+  days: UsageStatistics["daily"],
+  mode: UsageActivityMode,
+): UsageActivityBucket[] {
+  const daily = lastYearUsageDays(days).map((day) => ({
+    key: day.day,
+    label: formatDateLabel(day.day),
+    totalTokens: day.totalTokens,
+    inputTokens: day.inputTokens,
+    outputTokens: day.outputTokens,
+    reasoningTokens: day.reasoningTokens,
+    runs: day.runs,
+  }));
+  if (mode === "daily") return daily;
+
+  if (mode === "weekly") {
+    return weeklyUsageBars(days);
+  }
+
+  let totalTokens = 0;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let reasoningTokens = 0;
+  let runs = 0;
+  return daily.map((day) => {
+    totalTokens += day.totalTokens;
+    inputTokens += day.inputTokens;
+    outputTokens += day.outputTokens;
+    reasoningTokens += day.reasoningTokens;
+    runs += day.runs;
+    return {
+      ...day,
+      key: `cumulative-${day.key}`,
+      label: `${day.label} cumulative`,
+      totalTokens,
+      inputTokens,
+      outputTokens,
+      reasoningTokens,
+      runs,
+    };
+  });
+}
+
+function weeklyUsageBars(days: UsageStatistics["daily"]): UsageActivityBucket[] {
+  const daily = lastYearUsageDays(days).map((day) => ({
+    key: day.day,
+    label: formatDateLabel(day.day),
+    totalTokens: day.totalTokens,
+    inputTokens: day.inputTokens,
+    outputTokens: day.outputTokens,
+    reasoningTokens: day.reasoningTokens,
+    runs: day.runs,
+  }));
+  const weekly: UsageActivityBucket[] = [];
+  for (let i = 0; i < daily.length; i += 7) {
+    const weekDays = daily.slice(i, i + 7);
+    const first = weekDays[0];
+    const last = weekDays[weekDays.length - 1];
+    weekly.push({
+      key: `week-${first?.key ?? i}`,
+      label:
+        first && last
+          ? `${formatShortDate(first.key)} - ${formatShortDate(last.key)}`
+          : `Week ${weekly.length + 1}`,
+      totalTokens: sumUsageField(weekDays, "totalTokens"),
+      inputTokens: sumUsageField(weekDays, "inputTokens"),
+      outputTokens: sumUsageField(weekDays, "outputTokens"),
+      reasoningTokens: sumUsageField(weekDays, "reasoningTokens"),
+      runs: sumUsageField(weekDays, "runs"),
+    });
+  }
+  return weekly;
+}
+
+function barHeight(tokens: number, maxTokens: number): number {
+  if (tokens <= 0) return 4;
+  return Math.max(8, Math.round((tokens / Math.max(maxTokens, 1)) * 100));
+}
+
+function sumUsageField(
+  buckets: UsageActivityBucket[],
+  field: keyof Pick<
+    UsageActivityBucket,
+    "totalTokens" | "inputTokens" | "outputTokens" | "reasoningTokens" | "runs"
+  >,
+): number {
+  return buckets.reduce((sum, bucket) => sum + bucket[field], 0);
+}
+
+function activityAxisLabels(): string[] {
+  return ["Jul", "Aug", "Sep", "Oct", "Nov", "Dec", "Jan", "Feb", "Mar", "Apr", "May", "Jun"];
+}
+
+function lastYearUsageDays(days: UsageStatistics["daily"]) {
+  const byDay = new Map(days.map((day) => [day.day, day]));
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const start = new Date(today);
+  start.setDate(start.getDate() - 363);
+  const out: UsageStatistics["daily"] = [];
+  for (let cursor = new Date(start); cursor <= today; cursor.setDate(cursor.getDate() + 1)) {
+    const key = dateKey(cursor);
+    out.push(
+      byDay.get(key) ?? {
+        day: key,
+        totalTokens: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 0,
+        runs: 0,
+      },
+    );
+  }
+  return out;
+}
+
+function formatShortDate(day: string): string {
+  const date = new Date(`${day}T00:00:00`);
+  if (Number.isNaN(date.getTime())) return day;
+  return new Intl.DateTimeFormat("en", {
+    month: "short",
+    day: "numeric",
+  }).format(date);
+}
+
+function dateKey(date: Date): string {
+  const year = date.getFullYear();
+  const month = `${date.getMonth() + 1}`.padStart(2, "0");
+  const day = `${date.getDate()}`.padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+const LOCAL_PROVIDER_DRAFT = {
+  id: "local",
+  label: "Local",
+  baseUrl: "http://localhost:11434/v1",
+  apiKey: "",
+  enabled: true,
+};
+
+type OpenAiCompatibleProviderCardProps = {
+  providers: OpenAiCompatibleProvider[];
+  busy: boolean;
+  onProvidersChange: (providers: OpenAiCompatibleProvider[]) => void;
+  onChanged: () => void;
+};
+
+function OpenAiCompatibleProviderCard({
+  providers,
+  busy,
+  onProvidersChange,
+  onChanged,
+}: OpenAiCompatibleProviderCardProps) {
+  const [draft, setDraft] = useState(LOCAL_PROVIDER_DRAFT);
+  const [revealed, setRevealed] = useState(false);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+  const [results, setResults] = useState<OpenAiCompatibleModelSearchResult[]>([]);
+  const [searching, setSearching] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [mutating, setMutating] = useState<string | null>(null);
+  const searchSeq = useRef(0);
+
+  const selectedProvider = providers.find((provider) => provider.id === selectedId) ?? providers[0] ?? null;
+  const selectedModelIds = useMemo(
+    () => new Set(selectedProvider?.models.map((model) => model.id) ?? []),
+    [selectedProvider],
+  );
+
+  useEffect(() => {
+    if (selectedId && providers.some((provider) => provider.id === selectedId)) return;
+    setSelectedId(providers[0]?.id ?? null);
+  }, [providers, selectedId]);
+
+  useEffect(() => {
+    const trimmed = query.trim();
+    searchSeq.current += 1;
+    const seq = searchSeq.current;
+    setError(null);
+    if (!selectedProvider || !trimmed) {
+      setSearching(false);
+      setResults([]);
+      return;
+    }
+    setSearching(true);
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const found = await api.searchOpenAiCompatibleModels(selectedProvider.id, trimmed);
+          if (searchSeq.current !== seq) return;
+          setResults(found);
+        } catch (err) {
+          if (searchSeq.current !== seq) return;
+          setError(err instanceof Error ? err.message : String(err));
+          setResults([]);
+        } finally {
+          if (searchSeq.current === seq) setSearching(false);
+        }
+      })();
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [query, selectedProvider]);
+
+  const saveProvider = async () => {
+    setMutating("provider");
+    setError(null);
+    try {
+      const next = await api.saveOpenAiCompatibleProvider(draft);
+      onProvidersChange(next);
+      setSelectedId(next.find((provider) => provider.id === draft.id)?.id ?? next[0]?.id ?? null);
+      setDraft(LOCAL_PROVIDER_DRAFT);
+      onChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMutating(null);
+    }
+  };
+
+  const removeProvider = async (id: string) => {
+    setMutating(id);
+    setError(null);
+    try {
+      const next = await api.removeOpenAiCompatibleProvider(id);
+      onProvidersChange(next);
+      onChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMutating(null);
+    }
+  };
+
+  const addModel = async (model: OpenAiCompatibleModelSearchResult) => {
+    if (!selectedProvider) return;
+    setMutating(model.id);
+    setError(null);
+    try {
+      const next = await api.addOpenAiCompatibleModel(selectedProvider.id, model);
+      onProvidersChange(next);
+      onChanged();
+      setQuery("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMutating(null);
+    }
+  };
+
+  const addManualModel = async () => {
+    if (!selectedProvider || !query.trim()) return;
+    await addModel({
+      id: query.trim(),
+      name: query.trim(),
+      contextWindow: 128000,
+      maxOutputTokens: 16384,
+      supportsImages: false,
+      supportsThinking: false,
+      supportsTools: true,
+    });
+  };
+
+  const removeModel = async (id: string) => {
+    if (!selectedProvider) return;
+    setMutating(id);
+    setError(null);
+    try {
+      const next = await api.removeOpenAiCompatibleModel(selectedProvider.id, id);
+      onProvidersChange(next);
+      onChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMutating(null);
+    }
+  };
+
+  return (
+    <section className="settings-pane__provider-card settings-pane__provider-card--openrouter">
+      <div className="settings-pane__provider-main">
+        <div className="settings-pane__provider-mark" aria-hidden>
+          <Icon icon="solar:server-square-linear" width={24} height={24} />
+        </div>
+        <div className="settings-pane__provider-copy">
+          <div className="settings-pane__provider-title-row">
+            <h2>OpenAI-compatible</h2>
+            <span className="settings-pane__chip" data-tone={providers.length ? "ok" : "off"}>
+              <span className="settings-pane__chip-dot" />
+              {providers.length ? `${providers.length} configured` : "Optional"}
+            </span>
+          </div>
+          <p>Add localhost, Mistral, or any endpoint exposing OpenAI-style /chat/completions.</p>
+          {error && <div className="settings-pane__provider-error">{error}</div>}
+        </div>
+      </div>
+
+      <div className="settings-pane__provider-detail">
+        <div className="settings-pane__openrouter-list">
+          {providers.map((provider) => (
+            <div key={provider.id} className="settings-pane__openrouter-row">
+              <button
+                type="button"
+                className="settings-pane__btn"
+                onClick={() => setSelectedId(provider.id)}
+                data-primary={selectedProvider?.id === provider.id ? "true" : undefined}
+              >
+                <span>{provider.label}</span>
+              </button>
+              <span>{provider.modelCount} models</span>
+              <button
+                type="button"
+                className="settings-pane__icon-btn"
+                onClick={() => void removeProvider(provider.id)}
+                disabled={busy || mutating === provider.id}
+                title="Remove provider"
+                aria-label={`Remove ${provider.label}`}
+              >
+                <Icon icon="solar:trash-bin-trash-linear" width={13} height={13} />
+              </button>
+            </div>
+          ))}
+        </div>
+
+        <div className="settings-pane__actions">
+          <button type="button" className="settings-pane__btn" onClick={() => setDraft(LOCAL_PROVIDER_DRAFT)}>
+            Local preset
+          </button>
+        </div>
+
+        <div className="settings-pane__tool-grid">
+          <label className="settings-pane__tool-credential">
+            <span className="settings-pane__tool-credential-label">Provider id</span>
+            <div className="settings-pane__tool-credential-field">
+              <input value={draft.id} placeholder="local" onChange={(event) => setDraft((value) => ({ ...value, id: event.target.value }))} />
+            </div>
+          </label>
+          <label className="settings-pane__tool-credential">
+            <span className="settings-pane__tool-credential-label">Name</span>
+            <div className="settings-pane__tool-credential-field">
+              <input value={draft.label} placeholder="Local" onChange={(event) => setDraft((value) => ({ ...value, label: event.target.value }))} />
+            </div>
+          </label>
+          <label className="settings-pane__tool-credential">
+            <span className="settings-pane__tool-credential-label">Base URL</span>
+            <div className="settings-pane__tool-credential-field">
+              <input value={draft.baseUrl} placeholder="http://localhost:11434/v1" onChange={(event) => setDraft((value) => ({ ...value, baseUrl: event.target.value }))} />
+            </div>
+          </label>
+          <label className="settings-pane__tool-credential">
+            <span className="settings-pane__tool-credential-label">API key (optional)</span>
+            <div className="settings-pane__tool-credential-field">
+              <input type={revealed ? "text" : "password"} value={draft.apiKey} placeholder="Leave empty for localhost" onChange={(event) => setDraft((value) => ({ ...value, apiKey: event.target.value }))} />
+              <div className="settings-pane__tool-credential-actions">
+                <button type="button" className="settings-pane__icon-btn" onClick={() => setRevealed((value) => !value)}>
+                  <Icon icon={revealed ? "solar:eye-closed-linear" : "solar:eye-linear"} width={13} height={13} />
+                </button>
+              </div>
+            </div>
+          </label>
+        </div>
+        <button type="button" className="settings-pane__btn" data-primary="true" onClick={() => void saveProvider()} disabled={busy || mutating === "provider"}>
+          <Icon icon="solar:add-circle-linear" width={13} height={13} />
+          <span>{mutating === "provider" ? "Saving…" : "Save provider"}</span>
+        </button>
+
+        {selectedProvider && (
+          <>
+            <label className="settings-pane__tool-credential">
+              <span className="settings-pane__tool-credential-label">Models for {selectedProvider.label}</span>
+              <div className="settings-pane__tool-credential-field">
+                <input type="text" value={query} placeholder="Search /models or type a model id" onChange={(event) => setQuery(event.target.value)} />
+              </div>
+            </label>
+            {query.trim() && (
+              <div className="settings-pane__openrouter-results" aria-live="polite">
+                {searching ? (
+                  <div className="settings-pane__openrouter-hint">Searching…</div>
+                ) : results.length === 0 ? (
+                  <div className="settings-pane__openrouter-row">
+                    <span>No model found. Add typed id manually.</span>
+                    <button type="button" className="settings-pane__btn" onClick={() => void addManualModel()}>
+                      Add “{query.trim()}”
+                    </button>
+                  </div>
+                ) : (
+                  results.map((model) => {
+                    const added = selectedModelIds.has(model.id);
+                    return (
+                      <div key={model.id} className="settings-pane__openrouter-row">
+                        <span title={model.id}>{model.name || model.id}</span>
+                        {added ? (
+                          <span className="settings-pane__openrouter-added">Added</span>
+                        ) : (
+                          <button type="button" className="settings-pane__btn" onClick={() => void addModel(model)} disabled={mutating === model.id}>
+                            Add
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            )}
+            {selectedProvider.models.length > 0 && (
+              <div className="settings-pane__openrouter-list">
+                {selectedProvider.models.map((model) => (
+                  <div key={model.id} className="settings-pane__openrouter-row">
+                    <span title={model.id}>{model.name || model.id}</span>
+                    <button type="button" className="settings-pane__icon-btn" onClick={() => void removeModel(model.id)} disabled={mutating === model.id}>
+                      <Icon icon="solar:trash-bin-trash-linear" width={13} height={13} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </section>
+  );
+}
+
+// ---- Tools section -----------------------------------------------------
+
+type ToolsSectionProps = {
+  settings: ToolSettings | null;
+  loading: boolean;
+  saving: boolean;
+  dirty: boolean;
+  status: string | null;
+  onSave: () => void;
+  onUpdate: (name: string, patch: Partial<ToolConfig>) => void;
+  onPlanModePromptChange: (value: string) => void;
+  onImageProviderChange: (value: ImageProvider) => void;
+  onOpenAiImageUseSubscriptionChange: (value: boolean) => void;
+  onOpenAiImageApiKeyChange: (value: string) => void;
+  onNanoBananaApiKeyChange: (value: string) => void;
+  onWebSearchProviderChange: (value: WebSearchProvider) => void;
+  onLinkupApiKeyChange: (value: string) => void;
+  openAiStatus: OpenAiProviderStatus | null;
+};
+
+const TOOL_GROUPS = [
+  { id: "main", label: "Main Agent" },
+  { id: "swarm", label: "Swarm Agents" },
+] as const;
+
+type ToolGroupId = (typeof TOOL_GROUPS)[number]["id"];
+
+const SWARM_TOOL_NAMES = new Set([
+  "send_message",
+  "task_list",
+]);
+
+function ToolsSection({
+  settings,
+  loading,
+  saving,
+  dirty,
+  status,
+  onSave,
+  onUpdate,
+  onPlanModePromptChange,
+  onImageProviderChange,
+  onOpenAiImageUseSubscriptionChange,
+  onOpenAiImageApiKeyChange,
+  onNanoBananaApiKeyChange,
+  onWebSearchProviderChange,
+  onLinkupApiKeyChange,
+  openAiStatus,
+}: ToolsSectionProps) {
+  const tools = settings?.tools ?? [];
+  const planModePrompt = settings?.planModePrompt ?? "";
+  const defaultPlanModePrompt = settings?.defaultPlanModePrompt ?? "";
+  const imageProvider = settings?.imageProvider ?? "gptImage2";
+  const openaiImageUseSubscription = settings?.openaiImageUseSubscription ?? false;
+  const openaiImageApiKey = settings?.openaiImageApiKey ?? "";
+  const nanoBananaApiKey = settings?.nanoBananaApiKey ?? "";
+  const webSearchProvider = settings?.webSearchProvider ?? "classic";
+  const linkupApiKey = settings?.linkupApiKey ?? "";
+  const openAiConnected = openAiStatus?.connected === true;
+  const subscriptionActive =
+    imageProvider === "gptImage2" && openAiConnected && openaiImageUseSubscription;
+  const showImageKeyField =
+    imageProvider === "nanoBanana2" || !subscriptionActive;
+  const activeImageKey =
+    imageProvider === "nanoBanana2" ? nanoBananaApiKey : openaiImageApiKey;
+  const hasImageTool = tools.some((tool) => canonicalToolName(tool.name) === "create_image");
+  const hasWebSearchTool = tools.some((tool) => canonicalToolName(tool.name) === "web_search");
+  const enabledCount = tools.filter((tool) => tool.enabled).length;
+  const groups = TOOL_GROUPS.map((group) => {
+    const groupTools = tools.filter((tool) => toolGroupId(tool) === group.id);
+    return {
+      ...group,
+      tools: groupTools,
+      enabled: groupTools.filter((tool) => tool.enabled).length,
+    };
+  }).filter((group) => group.tools.length > 0);
+
+  return (
+    <>
+      <header className="settings-pane__header">
+        <div className="settings-pane__header-text">
+          <h1 className="settings-pane__title">Tools</h1>
+          <p className="settings-pane__subtitle">
+            {loading ? "Loading…" : `${enabledCount}/${tools.length} enabled`}
+          </p>
+        </div>
+        <div className="settings-pane__actions">
+          {status && (
+            <span
+              className="settings-pane__status"
+              data-tone={status === "Saved" || status === "Deleted" ? "ok" : "error"}
+            >
+              {status}
+            </span>
+          )}
+          <button
+            type="button"
+            className="settings-pane__btn"
+            data-primary="true"
+            onClick={onSave}
+            disabled={loading || saving || !dirty}
+          >
+            <Icon
+              icon={saving ? "solar:refresh-linear" : "solar:diskette-linear"}
+              width={13}
+              height={13}
+            />
+            <span>{saving ? "Saving…" : "Save"}</span>
+          </button>
+        </div>
+      </header>
+
+      <div className="settings-pane__body settings-pane__body--tools">
+        <div className="settings-pane__tool-settings-list">
+          <section className="settings-pane__tool-group">
+            <div className="settings-pane__tool-group-head">
+              <h2>Plan mode prompt</h2>
+              <span>
+                {planModePrompt === defaultPlanModePrompt ? "Default" : "Custom"}
+              </span>
+            </div>
+            <PlanModePromptSettingsItem
+              value={planModePrompt}
+              defaultValue={defaultPlanModePrompt}
+              onChange={onPlanModePromptChange}
+            />
+          </section>
+          {hasImageTool && (
+            <section className="settings-pane__tool-group">
+              <div className="settings-pane__tool-group-head">
+                <h2>Image generation</h2>
+              </div>
+              <div
+                className="settings-pane__tool-provider-switch"
+                role="group"
+                aria-label="Image provider"
+              >
+                <button
+                  type="button"
+                  data-active={imageProvider === "gptImage2" ? "true" : "false"}
+                  onClick={() => onImageProviderChange("gptImage2")}
+                >
+                  GPT Image 2
+                </button>
+                <button
+                  type="button"
+                  data-active={imageProvider === "nanoBanana2" ? "true" : "false"}
+                  onClick={() => onImageProviderChange("nanoBanana2")}
+                >
+                  Nano Banana 2
+                </button>
+              </div>
+              {imageProvider === "gptImage2" && (
+                <div
+                  className="settings-pane__tool-toggle-row"
+                  data-disabled={openAiConnected ? "false" : "true"}
+                >
+                  <div className="settings-pane__tool-toggle-text">
+                    <span className="settings-pane__tool-toggle-label">
+                      Use OpenAI subscription
+                    </span>
+                    <span className="settings-pane__tool-toggle-hint">
+                      {openAiConnected
+                        ? "Authenticate image requests with your connected OpenAI account instead of an API key."
+                        : "Connect OpenAI in Settings → Providers to use your subscription."}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="settings-pane__switch"
+                    role="switch"
+                    aria-checked={subscriptionActive}
+                    aria-label={
+                      subscriptionActive
+                        ? "Disable OpenAI subscription mode"
+                        : "Enable OpenAI subscription mode"
+                    }
+                    data-on={subscriptionActive ? "true" : "false"}
+                    disabled={!openAiConnected}
+                    onClick={() =>
+                      onOpenAiImageUseSubscriptionChange(!openaiImageUseSubscription)
+                    }
+                  >
+                    <span className="settings-pane__switch-thumb" />
+                  </button>
+                </div>
+              )}
+              {showImageKeyField && (
+                <ApiKeyField
+                  label={
+                    imageProvider === "nanoBanana2"
+                      ? "Gemini API key"
+                      : "OpenAI API key"
+                  }
+                  value={activeImageKey}
+                  placeholder={imageProvider === "nanoBanana2" ? "AIza..." : "sk-..."}
+                  onChange={
+                    imageProvider === "nanoBanana2"
+                      ? onNanoBananaApiKeyChange
+                      : onOpenAiImageApiKeyChange
+                  }
+                />
+              )}
+            </section>
+          )}
+          {hasWebSearchTool && (
+            <section className="settings-pane__tool-group">
+              <div className="settings-pane__tool-group-head">
+                <h2>Web search</h2>
+              </div>
+              <div
+                className="settings-pane__tool-provider-switch"
+                role="group"
+                aria-label="Web search provider"
+              >
+                <button
+                  type="button"
+                  data-active={webSearchProvider === "classic" ? "true" : "false"}
+                  onClick={() => onWebSearchProviderChange("classic")}
+                >
+                  Classic
+                </button>
+                <button
+                  type="button"
+                  data-active={webSearchProvider === "linkup" ? "true" : "false"}
+                  onClick={() => onWebSearchProviderChange("linkup")}
+                >
+                  LinkUp
+                </button>
+              </div>
+              {webSearchProvider === "linkup" && (
+                <ApiKeyField
+                  label="LinkUp API key"
+                  value={linkupApiKey}
+                  placeholder="linkup key"
+                  onChange={onLinkupApiKeyChange}
+                />
+              )}
+            </section>
+          )}
+          {groups.map((group) => (
+            <section className="settings-pane__tool-group" key={group.id}>
+              <div className="settings-pane__tool-group-head">
+                <h2>{group.label}</h2>
+                <span>
+                  {group.enabled}/{group.tools.length}
+                </span>
+              </div>
+              <div className="settings-pane__tool-group-list">
+                {group.tools.map((tool) => (
+                  <ToolSettingsItem
+                    key={tool.name}
+                    tool={tool}
+                    onUpdate={(patch) => onUpdate(tool.name, patch)}
+                  />
+                ))}
+              </div>
+            </section>
+          ))}
+          {!loading && tools.length === 0 && (
+            <div className="settings-pane__empty settings-pane__empty--main">
+              <WrenchIcon size={22} />
+              <span className="settings-pane__empty-title">No tools</span>
+            </div>
+          )}
+        </div>
+      </div>
+    </>
+  );
+}
+
+function toolGroupId(tool: ToolConfig): ToolGroupId {
+  return SWARM_TOOL_NAMES.has(canonicalToolName(tool.name)) ? "swarm" : "main";
+}
+
+function PlanModePromptSettingsItem({
+  value,
+  defaultValue,
+  onChange,
+}: {
+  value: string;
+  defaultValue: string;
+  onChange: (value: string) => void;
+}) {
+  const canReset = value !== defaultValue;
+  const rows = Math.min(18, Math.max(10, value.split("\n").length + 1));
+
+  return (
+    <div className="settings-pane__tool-config" data-on="true">
+      <div className="settings-pane__tool-config-head">
+        <span className="settings-pane__tool-config-name">
+          <span className="settings-pane__tool-config-glyph" aria-hidden>
+            <Icon icon="solar:document-text-linear" width={15} height={15} />
+          </span>
+          <span className="settings-pane__tool-config-label">
+            Prompt injected into Plan mode
+          </span>
+        </span>
+        <div className="settings-pane__tool-config-actions">
+          <button
+            type="button"
+            className="settings-pane__icon-btn"
+            aria-label="Reset Plan mode prompt"
+            title="Reset prompt"
+            disabled={!canReset}
+            onClick={() => onChange(defaultValue)}
+          >
+            <Icon icon="solar:refresh-linear" width={14} height={14} />
+          </button>
+        </div>
+      </div>
+      <p className="settings-pane__tool-config-help">
+        This text is appended to the system prompt only when the conversation is in
+        Plan mode.
+      </p>
+      <textarea
+        className="settings-pane__tool-config-desc settings-pane__tool-config-desc--prompt"
+        aria-label="Plan mode prompt"
+        value={value}
+        rows={rows}
+        placeholder="Plan mode instructions…"
+        onChange={(event) => onChange(event.target.value)}
+      />
+    </div>
+  );
+}
+
+function ToolSettingsItem({
+  tool,
+  onUpdate,
+}: {
+  tool: ToolConfig;
+  onUpdate: (patch: Partial<ToolConfig>) => void;
+}) {
+  const canReset = tool.description !== tool.defaultDescription;
+  const rows = Math.min(8, Math.max(3, tool.description.split("\n").length + 1));
+
+  return (
+    <div
+      className="settings-pane__tool-config"
+      data-on={tool.enabled ? "true" : "false"}
+    >
+      <div className="settings-pane__tool-config-head">
+        <span className="settings-pane__tool-config-name">
+          <span
+            className="settings-pane__tool-config-glyph"
+            aria-hidden
+          >
+            <ToolGlyph name={tool.name} />
+          </span>
+          <span className="settings-pane__tool-config-label">
+            {labelForTool(tool)}
+          </span>
+        </span>
+        <div className="settings-pane__tool-config-actions">
+          <button
+            type="button"
+            className="settings-pane__icon-btn"
+            aria-label={`Reset ${tool.name} description`}
+            title="Reset description"
+            disabled={!canReset}
+            onClick={() => onUpdate({ description: tool.defaultDescription })}
+          >
+            <Icon icon="solar:refresh-linear" width={14} height={14} />
+          </button>
+          <button
+            type="button"
+            className="settings-pane__switch"
+            role="switch"
+            aria-checked={tool.enabled}
+            aria-label={`${tool.enabled ? "Disable" : "Enable"} ${tool.name}`}
+            data-on={tool.enabled ? "true" : "false"}
+            onClick={() => onUpdate({ enabled: !tool.enabled })}
+          >
+            <span className="settings-pane__switch-thumb" />
+          </button>
+        </div>
+      </div>
+      <textarea
+        className="settings-pane__tool-config-desc"
+        aria-label={`${tool.name} description`}
+        value={tool.description}
+        rows={rows}
+        onChange={(event) => onUpdate({ description: event.target.value })}
+      />
+    </div>
+  );
+}
+
+// ---- MCP section component ---------------------------------------------
+
+type McpSectionProps = {
+  loading: boolean;
+  saving: boolean;
+  probing: boolean;
+  dirty: boolean;
+  status: string | null;
+  parseError: string | null;
+  jsonText: string;
+  onJsonChange: (value: string) => void;
+  onSave: () => void;
+  servers: McpServerConfig[];
+  probes: McpServerProbe[];
+  onSelectServer: (id: string) => void;
+  selectedServer: McpServerConfig | null;
+  advancedOpen: boolean;
+  onAdvancedOpenChange: (open: boolean) => void;
+  registryOpen: boolean;
+  onRegistryOpenChange: (open: boolean) => void;
+  onInstallRegistryServer: (entry: McpRegistryEntry, headers?: McpHeader[]) => void | Promise<void>;
+  selectedProbe: McpServerProbe | null;
+  knownToolCounts: Record<string, number>;
+  onToggleEnabled: (id: string) => void;
+  oauthStatuses: Record<string, McpOAuthStatus>;
+  oauthBusyId: string | null;
+  onConnectOAuth: (id: string) => void;
+  onCancelOAuth: (id: string) => void;
+  onDisconnectOAuth: (id: string) => void;
+  onMount: OnMount;
+};
+
+function McpSection({
+  loading,
+  saving,
+  probing,
+  dirty,
+  status,
+  parseError,
+  jsonText,
+  onJsonChange,
+  onSave,
+  servers,
+  probes,
+  onSelectServer,
+  selectedServer,
+  advancedOpen,
+  onAdvancedOpenChange,
+  registryOpen,
+  onRegistryOpenChange,
+  onInstallRegistryServer,
+  selectedProbe,
+  knownToolCounts,
+  onToggleEnabled,
+  oauthStatuses,
+  oauthBusyId,
+  onConnectOAuth,
+  onCancelOAuth,
+  onDisconnectOAuth,
+  onMount,
+}: McpSectionProps) {
+  const enabledCount = servers.filter((server) => server.enabled).length;
+  const failedCount = probes.filter((probe) => probe.enabled && !probe.ok).length;
+
+  return (
+    <>
+      <header className="settings-pane__header">
+        <div className="settings-pane__header-text">
+          <h1 className="settings-pane__title">MCP servers</h1>
+          <p className="settings-pane__subtitle">
+            {loading
+              ? "Loading servers…"
+              : servers.length === 0
+                ? "Browse the registry or paste an advanced mcp.json block."
+                : `${enabledCount}/${servers.length} enabled${failedCount ? ` · ${failedCount} need attention` : ""}`}
+          </p>
+        </div>
+        <div className="settings-pane__actions">
+          {status && (
+            <span className="settings-pane__status" data-tone={parseError ? "error" : "ok"}>
+              {status}
+            </span>
+          )}
+          <button
+            type="button"
+            className="settings-pane__btn"
+            onClick={() => {
+              onRegistryOpenChange(!registryOpen);
+              if (!registryOpen) onAdvancedOpenChange(false);
+            }}
+            disabled={loading}
+          >
+            <Icon icon="solar:shop-2-linear" width={13} height={13} />
+            <span>{registryOpen ? "Hide registry" : "Registry"}</span>
+          </button>
+          <button
+            type="button"
+            className="settings-pane__btn"
+            onClick={() => {
+              onAdvancedOpenChange(!advancedOpen);
+              if (!advancedOpen) onRegistryOpenChange(false);
+            }}
+            disabled={loading}
+          >
+            <Icon icon="solar:code-square-linear" width={13} height={13} />
+            <span>{advancedOpen ? "Hide config" : "Advanced config"}</span>
+          </button>
+          <button
+            type="button"
+            className="settings-pane__btn"
+            data-primary="true"
+            onClick={onSave}
+            disabled={loading || saving || !dirty}
+          >
+            <Icon
+              icon={saving ? "solar:refresh-linear" : "solar:diskette-linear"}
+              width={13}
+              height={13}
+            />
+            <span>{saving ? "Checking…" : dirty ? "Save changes" : "Saved"}</span>
+          </button>
+        </div>
+      </header>
+
+      <div className="settings-pane__body settings-pane__body--mcp">
+        <aside className="settings-pane__nav-list">
+          <div className="settings-pane__nav-list-head">
+            <span>Servers</span>
+            {probing && (
+              <span className="settings-pane__servers-meta">probing…</span>
+            )}
+          </div>
+          <div className="settings-pane__nav-list-items">
+            {servers.map((server) => {
+              const probe = probes.find((item) => item.serverId === server.id);
+              const tone = !server.enabled
+                ? "off"
+                : !probe
+                  ? "pending"
+                  : probe.ok
+                    ? "ok"
+                    : "error";
+              const isActive = selectedServer?.id === server.id;
+              const knownCount = knownToolCounts[server.id];
+              const toolCount = probe?.ok
+                ? probe.tools.length
+                : knownCount ?? null;
+              const toggleDisabled =
+                loading || saving || Boolean(parseError);
+              const displayName = server.name || "Untitled";
+              return (
+                <div
+                  key={server.id}
+                  className="settings-pane__nav-list-item"
+                  data-active={isActive ? "true" : "false"}
+                  data-on={server.enabled ? "true" : "false"}
+                >
+                  <button
+                    type="button"
+                    className="settings-pane__nav-list-item-main"
+                    onClick={() => onSelectServer(server.id)}
+                  >
+                    <span
+                      className="settings-pane__nav-list-item-dot"
+                      data-tone={tone}
+                      aria-hidden
+                    />
+                    <span className="settings-pane__nav-list-item-name">
+                      {displayName}
+                    </span>
+                    {toolCount !== null && (
+                      <span
+                        className="settings-pane__nav-list-item-count"
+                        data-on={server.enabled ? "true" : "false"}
+                        title={`${toolCount} tool${toolCount === 1 ? "" : "s"}`}
+                        aria-label={`${toolCount} tool${toolCount === 1 ? "" : "s"}`}
+                      >
+                        {toolCount}
+                      </span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    className="settings-pane__switch"
+                    role="switch"
+                    aria-checked={server.enabled}
+                    aria-label={`${server.enabled ? "Disable" : "Enable"} ${displayName}`}
+                    data-on={server.enabled ? "true" : "false"}
+                    disabled={toggleDisabled}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      onToggleEnabled(server.id);
+                    }}
+                  >
+                    <span className="settings-pane__switch-thumb" />
+                  </button>
+                </div>
+              );
+            })}
+            {servers.length === 0 && (
+              <div className="settings-pane__nav-list-empty">
+                No servers yet — add one in the raw config.
+              </div>
+            )}
+          </div>
+        </aside>
+
+        <main className="settings-pane__detail-pane">
+          {registryOpen ? (
+            <McpRegistryBrowser
+              installedServers={servers}
+              onInstall={onInstallRegistryServer}
+            />
+          ) : advancedOpen ? (
+            <div className="settings-pane__editor-card">
+              <div className="settings-pane__editor-bar">
+                <div className="settings-pane__editor-bar-left">
+                  <Icon icon="solar:code-square-linear" width={13} height={13} />
+                  <span>mcp.json</span>
+                </div>
+                <div className="settings-pane__editor-bar-right">
+                  {dirty ? (
+                    <span className="settings-pane__pill" data-tone="dirty">
+                      <span className="settings-pane__pill-dot" />
+                      Unsaved
+                    </span>
+                  ) : (
+                    <span className="settings-pane__pill" data-tone="ok">
+                      Synced
+                    </span>
+                  )}
+                </div>
+              </div>
+              <div className="settings-pane__editor-host">
+                <Editor
+                  value={jsonText}
+                  language="json"
+                  theme="daedalus-cool"
+                  onChange={(value) => onJsonChange(value ?? "")}
+                  onMount={onMount}
+                  options={{
+                    fontFamily:
+                      '"Geist Mono", ui-monospace, "SF Mono", Menlo, monospace',
+                    fontSize: 12,
+                    lineHeight: 18,
+                    minimap: { enabled: false },
+                    scrollBeyondLastLine: false,
+                    smoothScrolling: true,
+                    renderLineHighlight: "line",
+                    padding: { top: 12, bottom: 12 },
+                    tabSize: 2,
+                    wordWrap: "off",
+                    automaticLayout: true,
+                    lineNumbers: "on",
+                    lineNumbersMinChars: 3,
+                    folding: true,
+                    bracketPairColorization: { enabled: true },
+                    scrollbar: {
+                      verticalScrollbarSize: 9,
+                      horizontalScrollbarSize: 9,
+                    },
+                  }}
+                />
+              </div>
+              {parseError && (
+                <div className="settings-pane__editor-error">
+                  <Icon icon="solar:danger-triangle-linear" width={13} height={13} />
+                  <span>{parseError}</span>
+                </div>
+              )}
+            </div>
+          ) : selectedServer ? (
+            <ServerDetail
+              key={selectedServer.id}
+              server={selectedServer}
+              probe={selectedProbe}
+              probing={probing}
+              knownToolCount={knownToolCounts[selectedServer.id]}
+              oauthStatus={oauthStatuses[selectedServer.id]}
+              oauthBusy={oauthBusyId === selectedServer.id}
+              onConnectOAuth={onConnectOAuth}
+              onCancelOAuth={onCancelOAuth}
+              onDisconnectOAuth={onDisconnectOAuth}
+            />
+          ) : (
+            <div className="settings-pane__empty-state">
+              <Icon icon="solar:server-square-cloud-linear" width={18} height={18} />
+              <div>
+                <strong>No MCP servers configured yet.</strong>
+                <span>Use Advanced config to paste an MCP server block.</span>
+              </div>
+            </div>
+          )}
+        </main>
+      </div>
+    </>
+  );
+}
+
+const FEATURED_MCP_REGISTRY_ENTRIES: McpRegistryEntry[] = [
+  {
+    name: "ac.inference.sh/mcp",
+    title: "inference.sh",
+    description: "Run image, video, audio, LLM, 3D, and other AI app workflows from an MCP server.",
+    version: "1.0.1",
+    websiteUrl: null,
+    repositoryUrl: null,
+    remoteUrl: "https://sh.inference.ac",
+    remoteType: "streamable-http",
+    requiresAuth: false,
+    authHeaders: [],
+    packageCount: 0,
+  },
+  {
+    name: "ac.tandem/docs-mcp",
+    title: "Tandem Docs",
+    description: "Remote MCP server for docs, install guides, SDKs, workflows, and agent setup help.",
+    version: "0.3.2",
+    websiteUrl: "https://tandem.ac/docs-mcp",
+    repositoryUrl: "https://github.com/frumu-ai/tandem",
+    remoteUrl: "https://tandem.ac/mcp",
+    remoteType: "streamable-http",
+    requiresAuth: false,
+    authHeaders: [],
+    packageCount: 0,
+  },
+  {
+    name: "ai.smithery/smithery-ai-github",
+    title: "GitHub",
+    description: "Access GitHub repositories, files, search, issues, pull requests, and repository management.",
+    version: "1.0.0",
+    websiteUrl: null,
+    repositoryUrl: "https://github.com/smithery-ai/mcp-servers",
+    remoteUrl: "https://server.smithery.ai/@smithery-ai/github/mcp",
+    remoteType: "streamable-http",
+    requiresAuth: true,
+    authHeaders: [
+      {
+        name: "Authorization",
+        description: "Bearer token for Smithery authentication.",
+        valueTemplate: "Bearer {smithery_api_key}",
+        required: true,
+        secret: true,
+      },
+    ],
+    packageCount: 0,
+  },
+  {
+    name: "com.thenextgennexus/playwright-mcp-server",
+    title: "Playwright",
+    description: "Headless browser primitives for AI agents when sites need real JavaScript rendering.",
+    version: "1.0.0",
+    websiteUrl: "https://apify.com/nexgendata/playwright-mcp-server",
+    repositoryUrl: null,
+    remoteUrl: "https://nexgendata-mcp-proxy.steve-corbeil.workers.dev/playwright-mcp-server/mcp",
+    remoteType: "streamable-http",
+    requiresAuth: true,
+    authHeaders: [
+      {
+        name: "Authorization",
+        description: "Apify API token.",
+        valueTemplate: "Bearer {apify_api_token}",
+        required: true,
+        secret: true,
+      },
+    ],
+    packageCount: 0,
+  },
+  {
+    name: "agency.lona/trading",
+    title: "Lona Trading",
+    description: "Trading strategy development with backtesting, market data, and portfolio analysis.",
+    version: "2.0.0",
+    websiteUrl: "https://lona.agency",
+    repositoryUrl: "https://github.com/mindsightventures/lona",
+    remoteUrl: "https://mcp.lona.agency/mcp",
+    remoteType: "streamable-http",
+    requiresAuth: false,
+    authHeaders: [],
+    packageCount: 0,
+  },
+  {
+    name: "ai.abmeter/abmeter",
+    title: "ABMeter",
+    description: "Feature flagging and A/B testing platform with AI-first experimentation workflows.",
+    version: "0.1.0",
+    websiteUrl: "https://abmeter.ai",
+    repositoryUrl: "https://github.com/abmeter/abmeter",
+    remoteUrl: "https://mcp.abmeter.ai",
+    remoteType: "streamable-http",
+    requiresAuth: false,
+    authHeaders: [],
+    packageCount: 0,
+  },
+];
+
+function McpRegistryBrowser({
+  installedServers,
+  onInstall,
+}: {
+  installedServers: McpServerConfig[];
+  onInstall: (entry: McpRegistryEntry, headers?: McpHeader[]) => void | Promise<void>;
+}) {
+  const [query, setQuery] = useState("");
+  const [entries, setEntries] = useState<McpRegistryEntry[]>([]);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [installingName, setInstallingName] = useState<string | null>(null);
+  const [authOpenKey, setAuthOpenKey] = useState<string | null>(null);
+  const [authDrafts, setAuthDrafts] = useState<Record<string, Record<string, string>>>({});
+
+  const load = useCallback(async (cursor?: string | null) => {
+    if (cursor) {
+      setLoadingMore(true);
+    } else {
+      setLoading(true);
+    }
+    setError(null);
+    try {
+      const result = await api.searchMcpRegistry(query, cursor ?? null, 24);
+      const ranked = rankMcpRegistryEntries(result.entries, query);
+      setEntries((current) => (cursor ? dedupeMcpRegistryEntries([...current, ...ranked]) : ranked));
+      setNextCursor(result.nextCursor ?? null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      if (!cursor) {
+        setEntries([]);
+        setNextCursor(null);
+      }
+    } finally {
+      setLoading(false);
+      setLoadingMore(false);
+    }
+  }, [query]);
+
+  useEffect(() => {
+    const handle = window.setTimeout(() => {
+      void load(null);
+    }, 180);
+    return () => window.clearTimeout(handle);
+  }, [load]);
+
+  const installedUrls = useMemo(
+    () => new Set(installedServers.map((server) => server.url?.trim()).filter(Boolean)),
+    [installedServers],
+  );
+  const installedNames = useMemo(
+    () => new Set(installedServers.map((server) => server.name)),
+    [installedServers],
+  );
+  const displayedEntries = useMemo(
+    () => {
+      if (query.trim() && (entries.length > 0 || !error)) return entries;
+      return dedupeMcpRegistryEntries([...FEATURED_MCP_REGISTRY_ENTRIES, ...entries]);
+    },
+    [entries, error, query],
+  );
+  const featuredVisible = !query.trim();
+
+  return (
+    <div className="settings-pane__registry">
+      <div className="settings-pane__registry-head">
+        <div>
+          <h2>{featuredVisible ? "Featured MCP servers" : "MCP Registry"}</h2>
+          <p>{featuredVisible ? "Common servers are shown immediately; live registry results load when available." : "Searches the official MCP registry."}</p>
+        </div>
+        <label className="settings-pane__registry-search">
+          <Icon icon="solar:magnifer-linear" width={14} height={14} />
+          <input
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder="Search servers"
+            spellCheck={false}
+          />
+        </label>
+      </div>
+
+      <div className="settings-pane__registry-quick" aria-label="Popular MCP searches">
+        {["github", "playwright", "browser", "docs", "database", "slack"].map((term) => (
+          <button
+            key={term}
+            type="button"
+            data-active={query.trim().toLowerCase() === term ? "true" : undefined}
+            onClick={() => setQuery(term)}
+          >
+            {term}
+          </button>
+        ))}
+      </div>
+
+      {error ? (
+        <div className="settings-pane__registry-error" data-tone="warning">
+          <Icon icon="solar:danger-triangle-linear" width={13} height={13} />
+          <span>Live registry unavailable. Showing featured servers.</span>
+        </div>
+      ) : null}
+
+      <div className="settings-pane__registry-list" data-loading={loading ? "true" : "false"}>
+        {displayedEntries.map((entry) => {
+          const entryKey = mcpRegistryEntryKey(entry);
+          const authHeaders = mcpRegistryAuthHeadersForEntry(entry);
+          const authDraft = authDrafts[entryKey] ?? {};
+          const authComplete = mcpRegistryAuthComplete(authHeaders, authDraft);
+          const authOpen = authOpenKey === entryKey;
+          const installed =
+            Boolean(entry.remoteUrl && installedUrls.has(entry.remoteUrl.trim())) ||
+            installedNames.has(entry.title) ||
+            installedNames.has(entry.name);
+          const canInstall =
+            Boolean(entry.remoteUrl) &&
+            !installed &&
+            (!entry.requiresAuth || (authHeaders.length > 0 && authComplete));
+          const busy = installingName === entry.name;
+          return (
+            <div className="settings-pane__registry-row" key={`${entry.name}:${entry.version}`}>
+              <div className="settings-pane__registry-row-main">
+                <div className="settings-pane__registry-row-title">
+                  <strong>{entry.title || entry.name}</strong>
+                  <span>{entry.version}</span>
+                </div>
+                <p>{entry.description || "No description provided."}</p>
+                <div className="settings-pane__registry-meta">
+                  <span>{entry.remoteUrl ? entry.remoteType ?? "remote" : "local package"}</span>
+                  {entry.requiresAuth ? <span>auth needed</span> : null}
+                  {entry.repositoryUrl ? <span>GitHub</span> : null}
+                  {entry.packageCount > 0 ? (
+                    <span>{entry.packageCount} package{entry.packageCount === 1 ? "" : "s"}</span>
+                  ) : null}
+                </div>
+                {entry.remoteUrl ? (
+                  <code>{entry.remoteUrl}</code>
+                ) : (
+                  <code>Local package install is not enabled yet</code>
+                )}
+                {authOpen && authHeaders.length > 0 ? (
+                  <div className="settings-pane__registry-auth-fields">
+                    {authHeaders.map((header, index) => {
+                      const headerKey = mcpRegistryHeaderKey(header, index);
+                      return (
+                        <label key={headerKey}>
+                          <span>{header.name}</span>
+                          <input
+                            type={header.secret ? "password" : "text"}
+                            value={authDraft[headerKey] ?? ""}
+                            placeholder={mcpRegistryHeaderPlaceholder(header)}
+                            spellCheck={false}
+                            onChange={(event) => {
+                              const value = event.target.value;
+                              setAuthDrafts((current) => ({
+                                ...current,
+                                [entryKey]: {
+                                  ...(current[entryKey] ?? {}),
+                                  [headerKey]: value,
+                                },
+                              }));
+                            }}
+                          />
+                        </label>
+                      );
+                    })}
+                  </div>
+                ) : null}
+              </div>
+              <button
+                type="button"
+                className="settings-pane__btn"
+                data-primary={canInstall || (entry.requiresAuth && authHeaders.length > 0) ? "true" : undefined}
+                disabled={busy || installed || !entry.remoteUrl}
+                onClick={async () => {
+                  if (entry.requiresAuth && !authComplete) {
+                    setAuthOpenKey(entryKey);
+                    return;
+                  }
+                  setInstallingName(entry.name);
+                  try {
+                    await Promise.resolve(onInstall(entry, mcpRegistryHeadersFromDraft(authHeaders, authDraft)));
+                  } finally {
+                    setInstallingName(null);
+                  }
+                }}
+              >
+                <Icon
+                  icon={
+                    installed
+                      ? "solar:check-circle-linear"
+                      : busy
+                        ? "solar:refresh-linear"
+                        : entry.requiresAuth && !authComplete
+                          ? "solar:key-minimalistic-square-2-linear"
+                          : entry.remoteUrl
+                            ? "solar:plug-circle-linear"
+                            : "solar:lock-keyhole-linear"
+                  }
+                  width={13}
+                  height={13}
+                />
+                <span>{installed ? "Installed" : busy ? "Adding…" : entry.requiresAuth && !authComplete ? "Enter key" : entry.remoteUrl ? "Add" : "Local only"}</span>
+              </button>
+            </div>
+          );
+        })}
+        {!loading && displayedEntries.length === 0 ? (
+          <div className="settings-pane__registry-empty">
+            No registry servers match this search.
+          </div>
+        ) : null}
+      </div>
+
+      {nextCursor ? (
+        <button
+          type="button"
+          className="settings-pane__registry-more"
+          onClick={() => void load(nextCursor)}
+          disabled={loadingMore}
+        >
+          {loadingMore ? "Loading…" : "Load more"}
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+function dedupeMcpRegistryEntries(entries: McpRegistryEntry[]): McpRegistryEntry[] {
+  const seen = new Set<string>();
+  const out: McpRegistryEntry[] = [];
+  for (const entry of entries) {
+    const key = entry.remoteUrl?.trim() || entry.name;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(entry);
+  }
+  return out;
+}
+
+function rankMcpRegistryEntries(entries: McpRegistryEntry[], query: string): McpRegistryEntry[] {
+  const trimmed = query.trim().toLowerCase();
+  return [...entries].sort((a, b) => {
+    const scoreDelta = mcpRegistryScore(b, trimmed) - mcpRegistryScore(a, trimmed);
+    if (scoreDelta !== 0) return scoreDelta;
+    return (a.title || a.name).localeCompare(b.title || b.name);
+  });
+}
+
+function mcpRegistryScore(entry: McpRegistryEntry, query: string): number {
+  let score = 0;
+  if (entry.remoteUrl) score += 30;
+  if (!entry.requiresAuth) score += 20;
+  if (entry.repositoryUrl) score += 5;
+  if (entry.packageCount > 0) score += 3;
+  const haystack = `${entry.name} ${entry.title} ${entry.description}`.toLowerCase();
+  if (query) {
+    if (entry.name.toLowerCase() === query || entry.title.toLowerCase() === query) score += 80;
+    if (entry.name.toLowerCase().includes(query)) score += 35;
+    if (entry.title.toLowerCase().includes(query)) score += 30;
+    if (entry.description.toLowerCase().includes(query)) score += 8;
+  }
+  for (const term of ["github", "playwright", "browser", "docs", "database", "slack", "notion"]) {
+    if (haystack.includes(term)) score += 4;
+  }
+  return score;
+}
+
+function mcpRegistryEntryKey(entry: McpRegistryEntry): string {
+  return entry.remoteUrl?.trim() || `${entry.name}:${entry.version}`;
+}
+
+function mcpRegistryAuthHeadersForEntry(entry: McpRegistryEntry): McpRegistryAuthHeader[] {
+  if (!entry.requiresAuth) return [];
+  const headers = entry.authHeaders ?? [];
+  if (headers.length > 0) return headers;
+  return [
+    {
+      name: "Authorization",
+      description: "Authorization header required by this remote MCP server.",
+      valueTemplate: "Bearer {token}",
+      required: true,
+      secret: true,
+    },
+  ];
+}
+
+function mcpRegistryHeaderKey(header: McpRegistryAuthHeader, index: number): string {
+  return `${header.name}:${index}`;
+}
+
+function mcpRegistryAuthComplete(
+  headers: McpRegistryAuthHeader[],
+  draft: Record<string, string>,
+): boolean {
+  return headers.every((header, index) => {
+    if (!header.required && !header.secret) return true;
+    return Boolean(draft[mcpRegistryHeaderKey(header, index)]?.trim());
+  });
+}
+
+function mcpRegistryHeadersFromDraft(
+  headers: McpRegistryAuthHeader[],
+  draft: Record<string, string>,
+): McpHeader[] {
+  return headers
+    .map((header, index) => {
+      const raw = draft[mcpRegistryHeaderKey(header, index)]?.trim() ?? "";
+      return {
+        key: header.name,
+        value: mcpRegistryHeaderValue(header, raw),
+      };
+    })
+    .filter((header) => header.key.trim() && header.value.trim());
+}
+
+function mcpRegistryHeaderValue(header: McpRegistryAuthHeader, raw: string): string {
+  const value = raw.trim();
+  if (!value) return "";
+  const template = header.valueTemplate?.trim() ?? "";
+  if (/^bearer\s+/i.test(value) && /^bearer\s+/i.test(template)) {
+    return value;
+  }
+  if (template.includes("{")) {
+    return template.replace(/\{[^}]+\}/g, value);
+  }
+  if (!template && header.name.toLowerCase() === "authorization" && !/^\S+\s+/.test(value)) {
+    return `Bearer ${value}`;
+  }
+  return value;
+}
+
+function mcpRegistryHeaderPlaceholder(header: McpRegistryAuthHeader): string {
+  const template = header.valueTemplate?.trim();
+  if (template?.toLowerCase().startsWith("bearer ")) return "token";
+  if (template) return template;
+  if (header.name.toLowerCase() === "authorization") return "Bearer token";
+  return header.description ?? header.name;
+}
+
+type ServerDetailProps = {
+  server: McpServerConfig;
+  probe: McpServerProbe | null;
+  probing: boolean;
+  knownToolCount: number | undefined;
+  oauthStatus: McpOAuthStatus | undefined;
+  oauthBusy: boolean;
+  onConnectOAuth: (id: string) => void;
+  onCancelOAuth: (id: string) => void;
+  onDisconnectOAuth: (id: string) => void;
+};
+
+function ServerDetail({
+  server,
+  probe,
+  probing,
+  knownToolCount,
+  oauthStatus,
+  oauthBusy,
+  onConnectOAuth,
+  onCancelOAuth,
+  onDisconnectOAuth,
+}: ServerDetailProps) {
+  const [expandedTools, setExpandedTools] = useState<Set<string>>(
+    () => new Set<string>(),
+  );
+  const toggleTool = useCallback((toolName: string) => {
+    setExpandedTools((prev) => {
+      const next = new Set(prev);
+      if (next.has(toolName)) {
+        next.delete(toolName);
+      } else {
+        next.add(toolName);
+      }
+      return next;
+    });
+  }, []);
+  const tone = !server.enabled
+    ? "off"
+    : !probe
+      ? "pending"
+      : probe.ok
+        ? "ok"
+        : "error";
+  const statusLabel = !server.enabled
+    ? knownToolCount != null
+      ? `${knownToolCount} tool${knownToolCount === 1 ? "" : "s"}`
+      : "disabled"
+    : !probe
+      ? probing
+        ? "probing…"
+        : "pending"
+      : !probe.ok
+        ? "failed"
+        : `${probe.tools.length} tool${probe.tools.length === 1 ? "" : "s"}`;
+  const command = [server.command, ...server.args].join(" ").trim();
+
+  const serverUrl = server.url?.trim() ?? "";
+  const isUrlBased = serverUrl.length > 0;
+  // OAuth only applies to URL-based servers; surface it when the probe demands
+  // authentication or simply because a URL server is able to authenticate.
+  const canAuthenticate = isUrlBased || Boolean(probe?.authRequired);
+  const connecting = oauthStatus?.connectionState === "connecting";
+  const authenticated = connecting
+    ? false
+    : oauthStatus
+      ? oauthStatus.connected
+      : Boolean(probe?.authenticated);
+  const oauthError =
+    oauthStatus?.connectionState === "error" ? oauthStatus.error : null;
+  const authLabel = connecting
+    ? "Connecting\u2026"
+    : authenticated
+      ? "Connected"
+      : "Not connected";
+  const authTone = connecting ? "pending" : authenticated ? "ok" : "off";
+
+  return (
+    <div className="settings-pane__detail">
+      <div className="settings-pane__detail-head">
+        <span className="settings-pane__detail-title">{server.name}</span>
+        <span className="settings-pane__chip" data-tone={tone}>
+          <span className="settings-pane__chip-dot" />
+          {statusLabel}
+        </span>
+      </div>
+
+      <div className="settings-pane__detail-body">
+        {isUrlBased ? (
+          <code className="settings-pane__detail-cmd" title={serverUrl}>
+            {serverUrl}
+          </code>
+        ) : command ? (
+          <code className="settings-pane__detail-cmd" title={command}>
+            {command}
+          </code>
+        ) : null}
+        <div className="settings-pane__detail-meta">
+          <span className="settings-pane__detail-key">type</span>
+          <code>{isUrlBased ? "URL \u00b7 HTTP" : "stdio"}</code>
+        </div>
+        {server.cwd && (
+          <div className="settings-pane__detail-meta">
+            <span className="settings-pane__detail-key">cwd</span>
+            <code>{server.cwd}</code>
+          </div>
+        )}
+        {server.env.length > 0 && (
+          <div className="settings-pane__detail-meta">
+            <span className="settings-pane__detail-key">env</span>
+            <code>{server.env.map((item) => item.key).join(", ")}</code>
+          </div>
+        )}
+
+        {canAuthenticate && (
+          <div className="settings-pane__mcp-auth">
+            <div className="settings-pane__mcp-auth-head">
+              <span className="settings-pane__detail-section">
+                Authentication
+              </span>
+              <span className="settings-pane__chip" data-tone={authTone}>
+                <span className="settings-pane__chip-dot" />
+                {authLabel}
+              </span>
+            </div>
+            <div className="settings-pane__mcp-auth-row">
+              <span className="settings-pane__mcp-auth-hint">
+                {authenticated
+                  ? "Connected over OAuth. Disconnect to remove the stored token."
+                  : "Authenticate in your browser to load this server's tools."}
+              </span>
+              {connecting ? (
+                <button
+                  type="button"
+                  className="settings-pane__btn"
+                  onClick={() => onCancelOAuth(server.id)}
+                >
+                  <Icon
+                    icon="solar:close-circle-linear"
+                    width={13}
+                    height={13}
+                  />
+                  <span>Cancel</span>
+                </button>
+              ) : authenticated ? (
+                <button
+                  type="button"
+                  className="settings-pane__btn"
+                  onClick={() => onDisconnectOAuth(server.id)}
+                  disabled={oauthBusy}
+                >
+                  <Icon icon="solar:logout-2-linear" width={13} height={13} />
+                  <span>{oauthBusy ? "Disconnecting\u2026" : "Disconnect"}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="settings-pane__btn"
+                  data-primary="true"
+                  onClick={() => onConnectOAuth(server.id)}
+                  disabled={oauthBusy}
+                >
+                  <Icon
+                    icon={
+                      oauthBusy
+                        ? "solar:refresh-linear"
+                        : "solar:login-2-linear"
+                    }
+                    width={13}
+                    height={13}
+                  />
+                  <span>{oauthBusy ? "Opening\u2026" : "Connect"}</span>
+                </button>
+              )}
+            </div>
+            {oauthError && (
+              <div className="settings-pane__mcp-auth-error">{oauthError}</div>
+            )}
+          </div>
+        )}
+
+        {probe?.error && (
+          <div className="settings-pane__tools-error">{probe.error}</div>
+        )}
+
+        <div className="settings-pane__detail-section">Tools</div>
+        <div className="settings-pane__tool-list">
+          {probe?.tools.map((tool) => {
+            const isOpen = expandedTools.has(tool.toolName);
+            const hasDescription = Boolean(tool.description?.trim());
+            return (
+              <div className="settings-pane__tool" key={tool.toolName}>
+                <button
+                  type="button"
+                  className="settings-pane__tool-head"
+                  onClick={() => toggleTool(tool.toolName)}
+                  aria-expanded={isOpen}
+                  data-open={isOpen ? "true" : "false"}
+                >
+                  <span className="settings-pane__tool-head-text">
+                    <span className="settings-pane__tool-name">
+                      {tool.title || tool.name}
+                    </span>
+                    <code className="settings-pane__tool-id">
+                      {tool.toolName}
+                    </code>
+                  </span>
+                  <Icon
+                    icon="solar:alt-arrow-down-linear"
+                    width={12}
+                    height={12}
+                    className="settings-pane__tool-caret"
+                  />
+                </button>
+                {isOpen && (
+                  <div className="settings-pane__tool-body">
+                    {hasDescription ? (
+                      <Markdown
+                        text={tool.description ?? ""}
+                        onOpenFile={noop}
+                      />
+                    ) : (
+                      <div className="settings-pane__muted">
+                        No description provided.
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+          {probe?.ok && probe.tools.length === 0 && (
+            <div className="settings-pane__muted">Server returned no tools.</div>
+          )}
+          {!probe && (
+            <div className="settings-pane__muted">
+              {probing ? "Probing server…" : "No probe data yet."}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---- Sub-agent section -------------------------------------------------
+
+type SubAgentsSectionProps = {
+  settings: SubAgentSettings;
+  selectedAgent: SubAgentConfig | null;
+  loading: boolean;
+  saving: boolean;
+  dirty: boolean;
+  status: string | null;
+  availableModels: readonly ModelEntry[];
+  onSelect: (id: string) => void;
+  onAdd: () => void;
+  onDelete: (id: string) => void;
+  onSave: () => void;
+  onUpdate: (id: string, patch: Partial<SubAgentConfig>) => void;
+};
+
+function SubAgentsSection({
+  settings,
+  selectedAgent,
+  loading,
+  saving,
+  dirty,
+  status,
+  availableModels,
+  onSelect,
+  onAdd,
+  onDelete,
+  onSave,
+  onUpdate,
+}: SubAgentsSectionProps) {
+  const enabledCount = settings.agents.filter((agent) => agent.enabled).length;
+
+  return (
+    <>
+      <header className="settings-pane__header">
+        <div className="settings-pane__header-text">
+          <h1 className="settings-pane__title">Sub-agents</h1>
+          <p className="settings-pane__subtitle">
+            {settings.agents.length === 0
+              ? "Create focused agents the main agent can call as tools."
+              : `${enabledCount}/${settings.agents.length} available to the main agent`}
+          </p>
+        </div>
+        <div className="settings-pane__actions">
+          {status && (
+            <span
+              className="settings-pane__status"
+              data-tone={
+                status === "Saved" || status === "Created" || status === "Deleted"
+                  ? "ok"
+                  : "error"
+              }
+            >
+              {status}
+            </span>
+          )}
+          <button
+            type="button"
+            className="settings-pane__btn"
+            data-primary="true"
+            onClick={onSave}
+            disabled={loading || saving || !dirty}
+          >
+            <Icon
+              icon={saving ? "solar:refresh-linear" : "solar:diskette-linear"}
+              width={13}
+              height={13}
+            />
+            <span>{saving ? "Saving…" : "Save"}</span>
+          </button>
+        </div>
+      </header>
+
+      <div className="settings-pane__body settings-pane__body--subagents">
+        <aside className="settings-pane__nav-list">
+          <div className="settings-pane__nav-list-head">
+            <span>Agents</span>
+            <button
+              type="button"
+              className="settings-pane__nav-list-add"
+              onClick={onAdd}
+              aria-label="New agent"
+              title="New agent"
+            >
+              <Icon icon="solar:add-circle-linear" width={13} height={13} />
+            </button>
+          </div>
+          <div className="settings-pane__nav-list-items">
+            {settings.agents.map((agent) => (
+              <button
+                type="button"
+                key={agent.id}
+                className="settings-pane__nav-list-item"
+                data-active={selectedAgent?.id === agent.id ? "true" : "false"}
+                data-on={agent.enabled ? "true" : "false"}
+                onClick={() => onSelect(agent.id)}
+              >
+                <span
+                  className="settings-pane__nav-list-item-dot"
+                  data-tone={agent.enabled ? "ok" : "off"}
+                  aria-hidden
+                />
+                <span className="settings-pane__nav-list-item-name">
+                  {agent.name || "Untitled"}
+                </span>
+              </button>
+            ))}
+            {!loading && settings.agents.length === 0 && (
+              <div className="settings-pane__nav-list-empty">
+                No sub-agents yet — click + to start.
+              </div>
+            )}
+          </div>
+        </aside>
+
+        <main className="settings-pane__detail-pane">
+          {selectedAgent ? (
+            <SubAgentEditor
+              agent={selectedAgent}
+              availableModels={availableModels}
+              onUpdate={(patch) => onUpdate(selectedAgent.id, patch)}
+              onDelete={() => onDelete(selectedAgent.id)}
+            />
+          ) : (
+            <div className="settings-pane__empty settings-pane__empty--main">
+              <Icon
+                icon="solar:branching-paths-down-linear"
+                width={22}
+                height={22}
+              />
+              <span className="settings-pane__empty-title">
+                Select or create an agent
+              </span>
+            </div>
+          )}
+        </main>
+      </div>
+    </>
+  );
+}
+
+function SettingsPicker({
+  value,
+  options,
+  onSelect,
+}: {
+  value: string;
+  options: { value: string; label: string; icon?: string }[];
+  onSelect: (value: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (event: MouseEvent) => {
+      if (
+        ref.current &&
+        event.target instanceof Node &&
+        !ref.current.contains(event.target)
+      ) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [open]);
+
+  const selected = options.find((opt) => opt.value === value);
+
+  return (
+    <div className="settings-pane__picker" ref={ref}>
+      <button
+        type="button"
+        className="settings-pane__picker-btn"
+        data-open={open ? "true" : "false"}
+        onClick={() => setOpen((value) => !value)}
+      >
+        <span className="settings-pane__picker-label">
+          {selected?.icon && (
+            <Icon icon={selected.icon} width={12} height={12} />
+          )}
+          <span>{selected?.label ?? "—"}</span>
+        </span>
+        <Icon icon="solar:alt-arrow-down-linear" width={11} height={11} />
+      </button>
+      {open && (
+        <div className="settings-pane__picker-pop" role="menu">
+          {options.map((opt) => {
+            const isSelected = opt.value === value;
+            return (
+              <button
+                type="button"
+                key={opt.value}
+                className="settings-pane__picker-row"
+                data-selected={isSelected ? "true" : "false"}
+                onClick={() => {
+                  onSelect(opt.value);
+                  setOpen(false);
+                }}
+              >
+                <span className="settings-pane__picker-row-label">
+                  {opt.icon && (
+                    <Icon icon={opt.icon} width={12} height={12} />
+                  )}
+                  <span>{opt.label}</span>
+                </span>
+                {isSelected && (
+                  <Icon
+                    icon="solar:check-read-linear"
+                    width={12}
+                    height={12}
+                  />
+                )}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function settingsThinkingLabel(
+  level: (typeof THINKING_LEVELS)[number],
+  model: ModelEntry | null,
+): string {
+  if (model?.provider === "kimi" && level.value !== "off") return "Thinking";
+  return level.label;
+}
+
+function SubAgentEditor({
+  agent,
+  availableModels,
+  onUpdate,
+  onDelete,
+}: {
+  agent: SubAgentConfig;
+  availableModels: readonly ModelEntry[];
+  onUpdate: (patch: Partial<SubAgentConfig>) => void;
+  onDelete: () => void;
+}) {
+  const rawModelId = modelIdFromRef(agent.model);
+  const thinking = thinkingFromRef(agent.model);
+  const modelEntry =
+    availableModels.find((model) => model.value === rawModelId) ??
+    availableModels[0] ??
+    null;
+  const modelId = modelEntry?.value ?? rawModelId;
+  const thinkingOptions = modelEntry
+    ? THINKING_LEVELS.filter((level) => modelEntry.thinking.includes(level.value))
+    : [];
+
+  const updateModel = (nextModelId: ModelId) => {
+    const nextEntry =
+      availableModels.find((model) => model.value === nextModelId) ??
+      availableModels[0];
+    if (!nextEntry) return;
+    const nextThinking = nextEntry.thinking.includes(thinking)
+      ? thinking
+      : nextEntry.defaultThinking;
+    onUpdate({
+      model: modelRefWithThinking(modelRefFromId(nextModelId), nextThinking),
+    });
+  };
+
+  const updateThinking = (nextThinking: ThinkingLevel) => {
+    if (!modelEntry) return;
+    onUpdate({
+      model: modelRefWithThinking(modelRefFromId(modelId), nextThinking),
+    });
+  };
+
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  useEffect(() => {
+    if (!confirmDelete) return;
+    const id = window.setTimeout(() => setConfirmDelete(false), 3000);
+    return () => window.clearTimeout(id);
+  }, [confirmDelete]);
+  useEffect(() => {
+    setConfirmDelete(false);
+  }, [agent.id]);
+
+  return (
+    <div className="settings-pane__subagent-editor">
+      <div className="settings-pane__detail-head">
+        <input
+          className="settings-pane__detail-title-input"
+          value={agent.name}
+          onChange={(event) => onUpdate({ name: event.target.value })}
+          placeholder="Untitled agent"
+          aria-label="Agent name"
+        />
+        <div className="settings-pane__detail-head-actions">
+          <button
+            type="button"
+            className="settings-pane__icon-btn"
+            data-confirm={confirmDelete ? "true" : "false"}
+            onClick={() => {
+              if (confirmDelete) {
+                onDelete();
+              } else {
+                setConfirmDelete(true);
+              }
+            }}
+            title={confirmDelete ? "Click again to confirm" : "Delete agent"}
+            aria-label={confirmDelete ? "Confirm delete" : "Delete agent"}
+          >
+            {confirmDelete ? (
+              <span className="settings-pane__icon-btn-confirm">Delete?</span>
+            ) : (
+              <Icon icon="solar:trash-bin-trash-linear" width={13} height={13} />
+            )}
+          </button>
+          <button
+            type="button"
+            className="settings-pane__switch"
+            role="switch"
+            aria-checked={agent.enabled}
+            aria-label={`${agent.enabled ? "Disable" : "Enable"} ${agent.name}`}
+            data-on={agent.enabled ? "true" : "false"}
+            onClick={() => onUpdate({ enabled: !agent.enabled })}
+          >
+            <span className="settings-pane__switch-thumb" />
+          </button>
+        </div>
+      </div>
+
+      <div className="settings-pane__subagent-form">
+        <label className="settings-pane__field settings-pane__field--grow">
+          <span>Description seen by the main agent</span>
+          <textarea
+            value={agent.description}
+            onChange={(event) => onUpdate({ description: event.target.value })}
+          />
+        </label>
+
+        <div className="settings-pane__subagent-row">
+          <label className="settings-pane__field">
+            <span>Model</span>
+            <SettingsPicker
+              value={modelId}
+              options={availableModels.map((model) => ({
+                value: model.value,
+                label: model.label,
+                icon: PROVIDERS.find((p) => p.value === model.provider)?.icon,
+              }))}
+              onSelect={(value) => updateModel(value as ModelId)}
+            />
+          </label>
+          <label className="settings-pane__field">
+            <span>Thinking</span>
+            <SettingsPicker
+              value={thinking}
+              options={thinkingOptions.map((level) => ({
+                value: level.value,
+                label: settingsThinkingLabel(level, modelEntry),
+              }))}
+              onSelect={(value) => updateThinking(value as ThinkingLevel)}
+            />
+          </label>
+          <div className="settings-pane__field settings-pane__field--toggle">
+            <span>Visibility</span>
+            <button
+              type="button"
+              className="settings-pane__inline-toggle"
+              role="switch"
+              aria-checked={agent.hideForSameModel}
+              aria-label="Hide this sub-agent from the main agent when it uses the same model"
+              title="Hide this sub-agent from the main agent when it uses the same model"
+              data-on={agent.hideForSameModel ? "true" : "false"}
+              onClick={() => onUpdate({ hideForSameModel: !agent.hideForSameModel })}
+            >
+              <span className="settings-pane__inline-toggle-text">
+                Hide for same model
+              </span>
+              <span className="settings-pane__inline-toggle-track" aria-hidden="true">
+                <span className="settings-pane__inline-toggle-thumb" />
+              </span>
+            </button>
+          </div>
+        </div>
+
+        <label className="settings-pane__field settings-pane__field--grow settings-pane__field--code">
+          <span>Internal prompt</span>
+          <textarea
+            value={agent.prompt}
+            onChange={(event) => onUpdate({ prompt: event.target.value })}
+          />
+        </label>
+      </div>
+    </div>
+  );
+}
+
+// ---- Skills section ----------------------------------------------------
+
+type SkillsSectionProps = {
+  skills: InstalledSkill[];
+  allSkills: InstalledSkill[] | null;
+  loading: boolean;
+  saving: boolean;
+  dirty: boolean;
+  error: string | null;
+  status: string | null;
+  filter: string;
+  onFilterChange: (value: string) => void;
+  selectedSkill: InstalledSkill | null;
+  deleting: boolean;
+  onSelectSkill: (name: string) => void;
+  onRefresh: () => void;
+  onSave: () => void;
+  onCreate: () => void;
+  onToggleSkill: (name: string) => void;
+  onRevealSkill: (skill: InstalledSkill) => void;
+  onDeleteSkill: (skill: InstalledSkill) => void;
+  onSaveSkillContent: (skill: InstalledSkill, content: string) => Promise<boolean>;
+  registryOpen: boolean;
+  onRegistryOpenChange: (open: boolean) => void;
+  onInstallRegistrySkill: (entry: SkillRegistryEntry) => void | Promise<void>;
+  availableModels: readonly ModelEntry[];
+  generateOpen: boolean;
+  onGenerateOpenChange: (open: boolean) => void;
+  generating: boolean;
+  onGenerateSkill: (
+    description: string,
+    orchestratorModel: string,
+    executorModel: string,
+  ) => void;
+};
+
+type SkillGeneratorProps = {
+  availableModels: readonly ModelEntry[];
+  generating: boolean;
+  onGenerate: (
+    description: string,
+    orchestratorModel: string,
+    executorModel: string,
+  ) => void;
+};
+
+/// Inline panel that drives orchestrated skill creation: the orchestrator model
+/// plans the skill and writes a spec, the executor model turns it into the
+/// final SKILL.md. Both default to sensible role-appropriate picks.
+function SkillGenerator({
+  availableModels,
+  generating,
+  onGenerate,
+}: SkillGeneratorProps) {
+  const orchestrators = useMemo(
+    () => availableModels.filter((m) => m.role === "orchestrator" || m.role === "both"),
+    [availableModels],
+  );
+  const executors = useMemo(
+    () => availableModels.filter((m) => m.role === "executor" || m.role === "both"),
+    [availableModels],
+  );
+
+  const [description, setDescription] = useState("");
+  const [orchestrator, setOrchestrator] = useState<ModelId | "">(
+    () => orchestrators[0]?.value ?? "",
+  );
+  const [executor, setExecutor] = useState<ModelId | "">(
+    () => executors[executors.length - 1]?.value ?? executors[0]?.value ?? "",
+  );
+
+  const canGenerate =
+    !generating && description.trim().length > 0 && orchestrator !== "" && executor !== "";
+
+  return (
+    <div className="settings-pane__skill-generator">
+      <div className="settings-pane__skill-generator-head">
+        <Icon icon="solar:magic-stick-3-linear" width={14} height={14} />
+        <span>Daedalus Orchestrator</span>
+        <span className="settings-pane__skill-generator-hint">
+          One model plans &amp; prompts, another writes the SKILL.md.
+        </span>
+      </div>
+
+      <textarea
+        className="settings-pane__skill-generator-input"
+        rows={3}
+        value={description}
+        onChange={(event) => setDescription(event.target.value)}
+        placeholder="Describe the skill you want — e.g. fill and flatten PDF forms from a JSON payload."
+        disabled={generating}
+      />
+
+      <div className="settings-pane__skill-generator-row">
+        <label className="settings-pane__skill-generator-field">
+          <span className="settings-pane__skill-generator-label">
+            <Icon icon="solar:cpu-bolt-linear" width={12} height={12} />
+            Orchestrator
+          </span>
+          <select
+            value={orchestrator}
+            onChange={(event) => setOrchestrator(event.target.value as ModelId)}
+            disabled={generating || orchestrators.length === 0}
+          >
+            {orchestrators.length === 0 && <option value="">No model available</option>}
+            {orchestrators.map((m) => (
+              <option key={m.value} value={m.value}>
+                {m.label}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <label className="settings-pane__skill-generator-field">
+          <span className="settings-pane__skill-generator-label">
+            <Icon icon="solar:bolt-linear" width={12} height={12} />
+            Executor
+          </span>
+          <select
+            value={executor}
+            onChange={(event) => setExecutor(event.target.value as ModelId)}
+            disabled={generating || executors.length === 0}
+          >
+            {executors.length === 0 && <option value="">No model available</option>}
+            {executors.map((m) => (
+              <option key={m.value} value={m.value}>
+                {m.label}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <button
+          type="button"
+          className="settings-pane__btn"
+          data-primary="true"
+          onClick={() => onGenerate(description.trim(), orchestrator, executor)}
+          disabled={!canGenerate}
+        >
+          <Icon
+            icon={generating ? "solar:refresh-linear" : "solar:magic-stick-3-linear"}
+            width={13}
+            height={13}
+          />
+          <span>{generating ? "Generating…" : "Create skill"}</span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function SkillsSection({
+  skills,
+  allSkills,
+  loading,
+  saving,
+  dirty,
+  error,
+  status,
+  filter,
+  onFilterChange,
+  selectedSkill,
+  deleting,
+  onSelectSkill,
+  onRefresh,
+  onSave,
+  onCreate,
+  onToggleSkill,
+  onRevealSkill,
+  onDeleteSkill,
+  onSaveSkillContent,
+  registryOpen,
+  onRegistryOpenChange,
+  onInstallRegistrySkill,
+  availableModels,
+  generateOpen,
+  onGenerateOpenChange,
+  generating,
+  onGenerateSkill,
+}: SkillsSectionProps) {
+  const total = allSkills?.length ?? 0;
+  const visible = skills.length;
+  const enabled = allSkills?.filter((skill) => skill.enabled).length ?? 0;
+
+  return (
+    <>
+      <header className="settings-pane__header">
+        <div className="settings-pane__header-text">
+          <h1 className="settings-pane__title">Skills</h1>
+          <p className="settings-pane__subtitle">
+            {loading
+              ? "Scanning…"
+              : total === 0
+                ? "Drop SKILL.md files in .agents/skills or ~/.agents/skills."
+                : `${enabled}/${total} available to the agent`}
+          </p>
+        </div>
+        <div className="settings-pane__actions">
+          {status && (
+            <span
+              className="settings-pane__status"
+              data-tone={
+                status === "Saved" || status === "Created" || status === "Deleted" || status === "Installed"
+                  ? "ok"
+                  : "error"
+              }
+            >
+              {status}
+            </span>
+          )}
+          <button
+            type="button"
+            className="settings-pane__btn"
+            onClick={onCreate}
+            disabled={loading || saving || deleting}
+          >
+            <Icon icon="solar:add-circle-linear" width={13} height={13} />
+            <span>Add</span>
+          </button>
+          <button
+            type="button"
+            className="settings-pane__btn"
+            data-accent="true"
+            onClick={() => {
+              onGenerateOpenChange(!generateOpen);
+              if (!generateOpen) onRegistryOpenChange(false);
+            }}
+            disabled={loading || saving || deleting}
+            title="Generate a skill with the Daedalus Orchestrator"
+          >
+            <Icon icon="solar:magic-stick-3-linear" width={13} height={13} />
+            <span>{generateOpen ? "Hide generator" : "Generate"}</span>
+          </button>
+          <button
+            type="button"
+            className="settings-pane__btn"
+            onClick={onRefresh}
+            disabled={loading || deleting}
+          >
+            <Icon icon="solar:refresh-linear" width={13} height={13} />
+            <span>Rescan</span>
+          </button>
+          <button
+            type="button"
+            className="settings-pane__btn"
+            onClick={() => {
+              onRegistryOpenChange(!registryOpen);
+            }}
+            disabled={loading}
+          >
+            <Icon icon="solar:shop-2-linear" width={13} height={13} />
+            <span>{registryOpen ? "Hide registry" : "Registry"}</span>
+          </button>
+          <button
+            type="button"
+            className="settings-pane__btn"
+            data-primary="true"
+            onClick={onSave}
+            disabled={loading || saving || deleting || !dirty}
+          >
+            <Icon
+              icon={saving ? "solar:refresh-linear" : "solar:diskette-linear"}
+              width={13}
+              height={13}
+            />
+            <span>{saving ? "Saving…" : "Save"}</span>
+          </button>
+        </div>
+      </header>
+
+      {registryOpen && (
+        <SkillsRegistryBrowser
+          installedSkills={allSkills ?? []}
+          onInstall={onInstallRegistrySkill}
+        />
+      )}
+
+      {generateOpen && (
+        <SkillGenerator
+          availableModels={availableModels}
+          generating={generating}
+          onGenerate={onGenerateSkill}
+        />
+      )}
+
+      <div className="settings-pane__body settings-pane__body--skills">
+        <aside className="settings-pane__skill-list">
+          <div className="settings-pane__search">
+            <Icon icon="solar:magnifer-linear" width={13} height={13} />
+            <input
+              type="search"
+              value={filter}
+              onChange={(event) => onFilterChange(event.target.value)}
+              placeholder={total ? `Search ${total} skills` : "Search skills"}
+            />
+          </div>
+
+          {error && (
+            <div className="settings-pane__editor-error">
+              <Icon icon="solar:danger-triangle-linear" width={13} height={13} />
+              <span>{error}</span>
+            </div>
+          )}
+
+          <div className="settings-pane__skill-scroll">
+            {skills.map((skill) => (
+              <div
+                key={skill.name}
+                className="settings-pane__skill-item"
+                data-active={selectedSkill?.name === skill.name ? "true" : "false"}
+                role="button"
+                tabIndex={0}
+                onClick={() => onSelectSkill(skill.name)}
+                onKeyDown={(event) => {
+                  if (event.key !== "Enter" && event.key !== " ") return;
+                  event.preventDefault();
+                  onSelectSkill(skill.name);
+                }}
+              >
+                <div className="settings-pane__skill-row">
+                  <div className="settings-pane__subagent-list-head">
+                    <span className="settings-pane__skill-name">{skill.name}</span>
+                    <span
+                      className="settings-pane__skill-source"
+                      data-source={skill.source}
+                    >
+                      {skill.source === "workspace" ? "workspace" : "global"}
+                    </span>
+                    <span
+                      className="settings-pane__skill-state"
+                      data-enabled={skill.enabled ? "true" : "false"}
+                    >
+                      {skill.enabled ? "enabled" : "off"}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="settings-pane__switch"
+                    role="switch"
+                    aria-checked={skill.enabled}
+                    aria-label={`${skill.enabled ? "Disable" : "Enable"} ${skill.name}`}
+                    data-on={skill.enabled ? "true" : "false"}
+                    onKeyDown={(event) => {
+                      event.stopPropagation();
+                    }}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      onToggleSkill(skill.name);
+                    }}
+                  >
+                    <span className="settings-pane__switch-thumb" />
+                  </button>
+                </div>
+                {skill.description && (
+                  <span className="settings-pane__skill-desc">
+                    {skill.description}
+                  </span>
+                )}
+              </div>
+            ))}
+            {!loading && visible === 0 && total > 0 && (
+              <div className="settings-pane__muted settings-pane__muted--center">
+                No skills match.
+              </div>
+            )}
+            {!loading && total === 0 && (
+              <div className="settings-pane__empty">
+                <Icon icon="solar:magic-stick-3-linear" width={22} height={22} />
+                <span className="settings-pane__empty-title">No skills yet</span>
+                <span className="settings-pane__empty-sub">
+                  Create a folder under <code>.agents/skills/&lt;name&gt;/</code>{" "}
+                  with a <code>SKILL.md</code> file.
+                </span>
+              </div>
+            )}
+          </div>
+        </aside>
+
+        <div className="settings-pane__skill-preview">
+          {selectedSkill ? (
+            <SkillPreview
+              skill={selectedSkill}
+              saving={saving}
+              deleting={deleting}
+              onReveal={() => onRevealSkill(selectedSkill)}
+              onDelete={() => onDeleteSkill(selectedSkill)}
+              onSaveContent={(content) => onSaveSkillContent(selectedSkill, content)}
+            />
+          ) : (
+            <div className="settings-pane__empty settings-pane__empty--main">
+              <Icon icon="solar:document-text-linear" width={22} height={22} />
+              <span className="settings-pane__empty-title">
+                {total === 0 ? "Nothing to preview" : "Select a skill"}
+              </span>
+            </div>
+          )}
+        </div>
+      </div>
+    </>
+  );
+}
+
+// ---- Skills Registry Browser -------------------------------------------
+
+function SkillsRegistryBrowser({
+  installedSkills,
+  onInstall,
+}: {
+  installedSkills: InstalledSkill[];
+  onInstall: (entry: SkillRegistryEntry) => void | Promise<void>;
+}) {
+  const [query, setQuery] = useState("");
+  const [entries, setEntries] = useState<SkillRegistryEntry[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [installingName, setInstallingName] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const result = await api.searchSkillsRegistry(query, 24);
+      setEntries(result.entries);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setEntries([]);
+    } finally {
+      setLoading(false);
+    }
+  }, [query]);
+
+  useEffect(() => {
+    const handle = window.setTimeout(() => {
+      void load();
+    }, 180);
+    return () => window.clearTimeout(handle);
+  }, [load]);
+
+  const installedNames = useMemo(
+    () => new Set(installedSkills.map((skill) => skill.name.toLowerCase())),
+    [installedSkills],
+  );
+
+  return (
+    <div className="settings-pane__registry">
+      <div className="settings-pane__registry-head">
+        <div>
+          <h2>{query.trim() ? "Skills Registry" : "Featured skill packs"}</h2>
+          <p>{query.trim() ? "Searches GitHub for agent skill repositories." : "Curated collections of skills from the community."}</p>
+        </div>
+        <label className="settings-pane__registry-search">
+          <Icon icon="solar:magnifer-linear" width={14} height={14} />
+          <input
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder="Search skills"
+            spellCheck={false}
+          />
+        </label>
+      </div>
+
+      <div className="settings-pane__registry-quick" aria-label="Popular skill searches">
+        {["design", "frontend", "testing", "devops", "python", "rust"].map((term) => (
+          <button
+            key={term}
+            type="button"
+            data-active={query.trim().toLowerCase() === term ? "true" : undefined}
+            onClick={() => setQuery(term)}
+          >
+            {term}
+          </button>
+        ))}
+      </div>
+
+      {error ? (
+        <div className="settings-pane__registry-error" data-tone="warning">
+          <Icon icon="solar:danger-triangle-linear" width={13} height={13} />
+          <span>Live search unavailable. Showing featured packs.</span>
+        </div>
+      ) : null}
+
+      <div className="settings-pane__registry-list" data-loading={loading ? "true" : "false"}>
+        {entries.map((entry) => {
+          const installed = installedNames.has(entry.name.toLowerCase());
+          const busy = installingName === entry.name;
+          return (
+            <div className="settings-pane__registry-row" key={entry.name}>
+              <div className="settings-pane__registry-row-main">
+                <div className="settings-pane__registry-row-title">
+                  <strong>{entry.name}</strong>
+                  {entry.stars ? (
+                    <span title={`${entry.stars.toLocaleString()} stars`}>
+                      {`\u2605`} {entry.stars >= 1000 ? `${(entry.stars / 1000).toFixed(1)}k` : entry.stars}
+                    </span>
+                  ) : null}
+                </div>
+                <p>{entry.description || "No description provided."}</p>
+                <div className="settings-pane__registry-meta">
+                  <span>{entry.author}</span>
+                  {entry.tags.slice(0, 3).map((tag) => (
+                    <span key={tag}>{tag}</span>
+                  ))}
+                  {entry.skillCount > 1 ? (
+                    <span>{entry.skillCount} skills</span>
+                  ) : null}
+                </div>
+                <code>{entry.repoUrl}</code>
+              </div>
+              <button
+                type="button"
+                className="settings-pane__btn"
+                data-primary={!installed ? "true" : undefined}
+                disabled={busy || installed}
+                onClick={async () => {
+                  setInstallingName(entry.name);
+                  try {
+                    await Promise.resolve(onInstall(entry));
+                  } finally {
+                    setInstallingName(null);
+                  }
+                }}
+              >
+                <Icon
+                  icon={
+                    installed
+                      ? "solar:check-circle-linear"
+                      : busy
+                        ? "solar:refresh-linear"
+                        : "solar:download-linear"
+                  }
+                  width={13}
+                  height={13}
+                />
+                <span>{installed ? "Installed" : busy ? "Installing…" : "Install"}</span>
+              </button>
+            </div>
+          );
+        })}
+        {!loading && entries.length === 0 ? (
+          <div className="settings-pane__registry-empty">
+            No skills match this search.
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+function SkillPreview({
+  skill,
+  saving,
+  deleting,
+  onReveal,
+  onDelete,
+  onSaveContent,
+}: {
+  skill: InstalledSkill;
+  saving: boolean;
+  deleting: boolean;
+  onReveal: () => void;
+  onDelete: () => void;
+  onSaveContent: (content: string) => Promise<boolean>;
+}) {
+  const body = stripFrontmatter(skill.content);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [draftName, setDraftName] = useState(skill.name);
+  const [draftDescription, setDraftDescription] = useState(skill.description ?? "");
+  const [draftBody, setDraftBody] = useState(body);
+  const nameValid = draftName.trim().length > 0;
+
+  const resetDraft = useCallback(() => {
+    setDraftName(skill.name);
+    setDraftDescription(skill.description ?? "");
+    setDraftBody(stripFrontmatter(skill.content));
+  }, [skill.content, skill.description, skill.name]);
+
+  useEffect(() => {
+    if (!confirmDelete) return;
+    const id = window.setTimeout(() => setConfirmDelete(false), 3000);
+    return () => window.clearTimeout(id);
+  }, [confirmDelete]);
+
+  useEffect(() => {
+    setConfirmDelete(false);
+    setEditing(false);
+    resetDraft();
+  }, [resetDraft, skill.absolutePath]);
+
+  const saveDraft = useCallback(async () => {
+    if (!nameValid || saving || deleting) return;
+    const ok = await onSaveContent(
+      buildSkillContent(draftName, draftDescription, draftBody),
+    );
+    if (ok) setEditing(false);
+  }, [deleting, draftBody, draftDescription, draftName, nameValid, onSaveContent, saving]);
+
+  return (
+    <article className="settings-pane__skill-doc">
+      <header className="settings-pane__skill-doc-head">
+        <div className="settings-pane__skill-doc-top">
+          <div className="settings-pane__skill-doc-title">
+            {editing ? (
+              <input
+                className="settings-pane__skill-doc-title-input"
+                value={draftName}
+                onChange={(event) => setDraftName(event.target.value)}
+                placeholder="skill-name"
+                aria-invalid={!nameValid}
+                spellCheck={false}
+                autoFocus
+              />
+            ) : (
+              <h2>{skill.name}</h2>
+            )}
+            <span
+              className="settings-pane__skill-source"
+              data-source={skill.source}
+            >
+              {skill.source === "workspace" ? "workspace" : "global"}
+            </span>
+          </div>
+          <div className="settings-pane__skill-doc-actions">
+            {editing ? (
+              <>
+                <button
+                  type="button"
+                  className="settings-pane__skill-doc-action"
+                  onClick={() => {
+                    resetDraft();
+                    setEditing(false);
+                  }}
+                  disabled={saving || deleting}
+                >
+                  <Icon icon="solar:close-circle-linear" width={13} height={13} />
+                  <span>Cancel</span>
+                </button>
+                <button
+                  type="button"
+                  className="settings-pane__skill-doc-action"
+                  data-primary="true"
+                  onClick={() => void saveDraft()}
+                  disabled={saving || deleting || !nameValid}
+                >
+                  <Icon
+                    icon={saving ? "solar:refresh-linear" : "solar:diskette-linear"}
+                    width={13}
+                    height={13}
+                  />
+                  <span>{saving ? "Saving…" : "Save"}</span>
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="settings-pane__skill-doc-action"
+                onClick={() => setEditing(true)}
+                disabled={saving || deleting}
+                title="Edit skill content"
+              >
+                <Icon icon="solar:code-square-linear" width={13} height={13} />
+                <span>Raw</span>
+              </button>
+            )}
+            {!editing && (
+              <>
+                <button
+                  type="button"
+                  className="settings-pane__skill-doc-action"
+                  onClick={onReveal}
+                  disabled={saving || deleting}
+                  title="Reveal in Finder"
+                  aria-label={`Reveal ${skill.name} in Finder`}
+                >
+                  <Icon icon="solar:folder-open-linear" width={13} height={13} />
+                  <span>Reveal in Finder</span>
+                </button>
+                <button
+                  type="button"
+                  className="settings-pane__skill-doc-action"
+                  data-danger="true"
+                  data-confirm={confirmDelete ? "true" : "false"}
+                  disabled={saving || deleting}
+                  title={confirmDelete ? "Click again to confirm" : "Delete skill"}
+                  aria-label={confirmDelete ? "Confirm skill delete" : `Delete ${skill.name}`}
+                  onClick={() => {
+                    if (confirmDelete) {
+                      onDelete();
+                    } else {
+                      setConfirmDelete(true);
+                    }
+                  }}
+                >
+                  <Icon
+                    icon={
+                      deleting
+                        ? "solar:refresh-linear"
+                        : "solar:trash-bin-trash-linear"
+                    }
+                    width={13}
+                    height={13}
+                  />
+                  <span>
+                    {deleting
+                      ? "Deleting..."
+                      : confirmDelete
+                        ? "Confirm delete"
+                        : "Delete"}
+                  </span>
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+        <code className="settings-pane__skill-path">{skill.absolutePath}</code>
+        {editing ? (
+          <input
+            className="settings-pane__skill-doc-desc-input"
+            value={draftDescription}
+            onChange={(event) => setDraftDescription(event.target.value)}
+            placeholder="When should the agent reach for this skill?"
+            spellCheck={false}
+          />
+        ) : (
+          skill.description && (
+            <p className="settings-pane__skill-doc-desc">{skill.description}</p>
+          )
+        )}
+      </header>
+      {editing ? (
+        <div className="settings-pane__skill-doc-editor">
+          {!nameValid && (
+            <div className="settings-pane__editor-error">
+              <Icon icon="solar:danger-triangle-linear" width={13} height={13} />
+              <span>Name is required.</span>
+            </div>
+          )}
+          <div className="settings-pane__skill-doc-editor-host">
+            <Editor
+              value={draftBody}
+              language="markdown"
+              theme="daedalus-cool"
+              onChange={(value) => setDraftBody(value ?? "")}
+              onMount={(_editor, monaco) => defineDaedalusCoolTheme(monaco)}
+              options={{
+                fontFamily:
+                  '"Geist Mono", ui-monospace, "SF Mono", Menlo, monospace',
+                fontSize: 12,
+                lineHeight: 18,
+                minimap: { enabled: false },
+                scrollBeyondLastLine: false,
+                smoothScrolling: true,
+                renderLineHighlight: "line",
+                padding: { top: 12, bottom: 12 },
+                tabSize: 2,
+                wordWrap: "on",
+                automaticLayout: true,
+                lineNumbers: "on",
+                lineNumbersMinChars: 3,
+                folding: true,
+                scrollbar: {
+                  verticalScrollbarSize: 9,
+                  horizontalScrollbarSize: 9,
+                },
+              }}
+            />
+          </div>
+        </div>
+      ) : (
+        <div className="settings-pane__skill-doc-body">
+          <Markdown text={body || "_(empty SKILL.md)_"} onOpenFile={noop} />
+        </div>
+      )}
+    </article>
+  );
+}
+
+function noop(): void {}
+
+function WrenchIcon({
+  size,
+  className,
+}: {
+  size: number;
+  className?: string;
+}) {
+  return (
+    <Wrench
+      size={size}
+      strokeWidth={2}
+      className={className}
+      aria-hidden
+    />
+  );
+}
+
+function stripFrontmatter(content: string): string {
+  if (!content.startsWith("---")) return content.trim();
+  const end = content.indexOf("\n---", 3);
+  if (end === -1) return content.trim();
+  return content.slice(end + 4).trim();
+}
+
+type MonacoNs = Parameters<OnMount>[1];
+
+function defineDaedalusCoolTheme(monaco: MonacoNs): void {
+  monaco.editor.defineTheme("daedalus-cool", {
+    base: "vs-dark",
+    inherit: true,
+    rules: [
+      { token: "comment", foreground: "52555c" },
+      { token: "keyword", foreground: "c4b5fd" },
+      { token: "string", foreground: "86efac" },
+      { token: "number", foreground: "f5a683" },
+      { token: "type", foreground: "e8bb6a" },
+      { token: "function", foreground: "9fc2ff" },
+      { token: "variable", foreground: "e8e9ec" },
+      { token: "constant", foreground: "f5a683" },
+      { token: "regexp", foreground: "86efac" },
+      { token: "tag", foreground: "f5a1ab" },
+      { token: "attribute.name", foreground: "c4b5fd" },
+    ],
+    colors: {
+      "editor.background": "#0b0b0d",
+      "editor.foreground": "#e8e9ec",
+      "editor.lineHighlightBackground": "#0f1013",
+      "editorLineNumber.foreground": "#3a3d44",
+      "editorLineNumber.activeForeground": "#9aa0a8",
+      "editorCursor.foreground": "#3b82f6",
+      "editor.selectionBackground": "#1e2b4a",
+      "editor.inactiveSelectionBackground": "#141518",
+      "editorIndentGuide.background1": "#141518",
+      "editorIndentGuide.activeBackground1": "#23252b",
+      "editorGutter.background": "#0b0b0d",
+      "editorWidget.background": "#0f1013",
+      "editorWidget.border": "#23252b",
+      "editorHoverWidget.background": "#0f1013",
+      "editorHoverWidget.border": "#23252b",
+      "editorSuggestWidget.background": "#0f1013",
+      "editorSuggestWidget.border": "#23252b",
+      "editorSuggestWidget.selectedBackground": "#1e2b4a",
+      "editorBracketMatch.background": "#1e2b4a",
+      "editorBracketMatch.border": "#3b82f6",
+      "scrollbarSlider.background": "#23252bcc",
+      "scrollbarSlider.hoverBackground": "#2b2e35cc",
+      "scrollbarSlider.activeBackground": "#3a3d44cc",
+    },
+  });
+  monaco.editor.setTheme("daedalus-cool");
+}
+
+function buildSkillContent(name: string, description: string, body: string): string {
+  const normalizedBody = body.replace(/\r\n/g, "\n").trimEnd();
+  return [
+    "---",
+    `name: ${cleanFrontmatterValue(name)}`,
+    `description: ${cleanFrontmatterValue(description)}`,
+    "---",
+    "",
+    normalizedBody,
+  ].join("\n");
+}
+
+function cleanFrontmatterValue(value: string): string {
+  return value.replace(/\r?\n/g, " ").trim();
+}
+
+function createSubAgent(
+  index: number,
+  availableModels: readonly ModelEntry[] = MODELS,
+): SubAgentConfig {
+  const id =
+    typeof crypto !== "undefined" && "randomUUID" in crypto
+      ? crypto.randomUUID()
+      : `agent-${Date.now()}-${index}`;
+  const model = availableModels[0] ?? MODELS[0];
+  return {
+    id,
+    name: `Sub-agent ${index}`,
+    description: "Use this agent for focused research or implementation tasks.",
+    prompt: "",
+    model: modelRefWithThinking(modelRefFromId(model.value), model.defaultThinking),
+    hideForSameModel: false,
+    enabled: true,
+  };
+}
+
+function normalizeSubAgentSettings(settings: SubAgentSettings): SubAgentSettings {
+  return {
+    agents: (settings.agents ?? []).map((agent, index) => ({
+      id: agent.id || `agent-${index + 1}`,
+      name: agent.name || `Sub-agent ${index + 1}`,
+      description: agent.description ?? "",
+      prompt: agent.prompt ?? "",
+      model:
+        agent.model ??
+        modelRefWithThinking(modelRefFromId(MODELS[0].value), MODELS[0].defaultThinking),
+      hideForSameModel: agent.hideForSameModel === true,
+      enabled: agent.enabled !== false,
+    })),
+  };
+}
+
+function subAgentSettingsFingerprint(settings: SubAgentSettings): string {
+  return JSON.stringify(normalizeSubAgentSettings(settings));
+}
+
+function settingsFromSkills(skills: InstalledSkill[]): SkillSettings {
+  return {
+    skills: skills.map((skill) => ({
+      name: skill.name,
+      enabled: skill.enabled,
+    })),
+  };
+}
+
+function skillsFingerprint(skills: InstalledSkill[]): string {
+  return JSON.stringify(settingsFromSkills(skills));
+}
+
+function normalizeToolSettings(settings: ToolSettings): ToolSettings {
+  const seen = new Set<string>();
+  const imageProvider =
+    settings.imageProvider === "nanoBanana2" ? "nanoBanana2" : "gptImage2";
+  const defaultPlanModePrompt = settings.defaultPlanModePrompt ?? "";
+  const planModePrompt = settings.planModePrompt ?? defaultPlanModePrompt;
+  return {
+    imageProvider,
+    openaiImageUseSubscription: settings.openaiImageUseSubscription === true,
+    planModePrompt,
+    defaultPlanModePrompt,
+    openaiImageApiKey: settings.openaiImageApiKey ?? "",
+    nanoBananaApiKey: settings.nanoBananaApiKey ?? "",
+    webSearchProvider:
+      settings.webSearchProvider === "linkup" ? "linkup" : "classic",
+    linkupApiKey: settings.linkupApiKey ?? "",
+    tools: (settings.tools ?? []).flatMap((tool) => {
+      const name = canonicalToolName(tool.name?.trim() ?? "");
+      if (!name || seen.has(name)) return [];
+      seen.add(name);
+      const defaultDescription = tool.defaultDescription ?? tool.description ?? "";
+      return [
+        {
+          name,
+          displayName: tool.displayName?.trim() || undefined,
+          description: tool.description ?? defaultDescription,
+          defaultDescription,
+          enabled: tool.enabled !== false,
+        },
+      ];
+    }),
+  };
+}
+
+function toolSettingsFingerprint(settings: ToolSettings): string {
+  return JSON.stringify(normalizeToolSettings(settings));
+}
+
+// ---- JSON parsing helpers (unchanged) ----------------------------------
+
+function parseMcpJson(source: string): McpSettings {
+  const trimmed = source.trim();
+  if (!trimmed) return EMPTY_SETTINGS;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch (err) {
+    throw new Error(err instanceof Error ? err.message : "Invalid JSON");
+  }
+
+  return normalizeSettings(settingsFromUnknown(parsed));
+}
+
+function settingsFromUnknown(value: unknown): McpSettings {
+  if (Array.isArray(value)) {
+    return {
+      servers: value.map((item, index) => serverFromUnknown(item, `server-${index + 1}`)),
+    };
+  }
+
+  if (!isRecord(value)) {
+    throw new Error("JSON must be an object or an array");
+  }
+
+  if (isRecord(value.mcpServers)) {
+    return {
+      servers: Object.entries(value.mcpServers).map(([name, config]) =>
+        serverFromUnknown(config, name),
+      ),
+    };
+  }
+
+  if (Array.isArray(value.servers)) {
+    return {
+      servers: value.servers.map((item, index) =>
+        serverFromUnknown(item, `server-${index + 1}`),
+      ),
+    };
+  }
+
+  throw new Error('Use {"mcpServers": {...}} or {"servers": [...]}');
+}
+
+function serverFromUnknown(value: unknown, fallbackName: string): McpServerConfig {
+  if (!isRecord(value)) {
+    throw new Error(`Invalid MCP config for ${fallbackName}`);
+  }
+
+  const name = stringValue(value.name) || fallbackName;
+  const command = stringValue(value.command);
+  const url = stringValue(value.url);
+  if (!command && !url) {
+    throw new Error(`Missing command or url for ${name}`);
+  }
+
+  return {
+    id: stringValue(value.id) || deterministicId(name),
+    name,
+    command,
+    url: url || null,
+    args: arrayOfStrings(value.args),
+    env: envFromUnknown(value.env),
+    headers: headersFromUnknown(value.headers),
+    auth: authFromUnknown(value.auth),
+    cwd: stringValue(value.cwd) || null,
+    enabled: value.enabled === false || value.disabled === true ? false : true,
+  };
+}
+
+function normalizeSettings(settings: McpSettings): McpSettings {
+  const seen = new Map<string, number>();
+  return {
+    servers: (settings.servers ?? []).map((server, index) => {
+      const name = server.name || `server-${index + 1}`;
+      const baseId = server.id || deterministicId(name);
+      const count = seen.get(baseId) ?? 0;
+      seen.set(baseId, count + 1);
+      const id = count ? `${baseId}-${count + 1}` : baseId;
+      const url =
+        typeof server.url === "string" && server.url.trim()
+          ? server.url.trim()
+          : null;
+      return {
+        id,
+        name,
+        command: server.command ?? "",
+        url,
+        args: server.args ?? [],
+        env: server.env ?? [],
+        headers: server.headers ?? [],
+        auth: server.auth ?? null,
+        cwd: server.cwd ?? null,
+        enabled: server.enabled ?? true,
+      };
+    }),
+  };
+}
+
+function settingsToJson(settings: McpSettings): string {
+  const mcpServers: Record<string, unknown> = {};
+  for (const server of settings.servers) {
+    const entry: Record<string, unknown> = {};
+    const url = server.url?.trim();
+    if (url) {
+      entry.url = url;
+    } else {
+      entry.command = server.command;
+    }
+    if (server.args.length) entry.args = server.args;
+    if (server.cwd) entry.cwd = server.cwd;
+    if (server.env.length) entry.env = envToObject(server.env);
+    if (server.headers.length) entry.headers = headersToObject(server.headers);
+    const auth = server.auth ? authToJson(server.auth) : null;
+    if (auth) entry.auth = auth;
+    if (!server.enabled) entry.disabled = true;
+    mcpServers[server.name || server.id] = entry;
+  }
+
+  return `${JSON.stringify({ mcpServers }, null, 2)}\n`;
+}
+
+function deterministicId(name: string): string {
+  return `mcp_${slug(name) || "server"}`;
+}
+
+function uniqueMcpServerId(servers: McpServerConfig[], baseId: string): string {
+  const ids = new Set(servers.map((server) => server.id));
+  if (!ids.has(baseId)) return baseId;
+  for (let index = 2; ; index += 1) {
+    const candidate = `${baseId}-${index}`;
+    if (!ids.has(candidate)) return candidate;
+  }
+}
+
+function slug(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+}
+
+function stringValue(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function arrayOfStrings(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string")
+    : [];
+}
+
+function envFromUnknown(value: unknown): McpEnvVar[] {
+  if (!value) return [];
+  if (Array.isArray(value)) {
+    return value
+      .filter(isRecord)
+      .map((item) => ({ key: stringValue(item.key), value: stringValue(item.value) }))
+      .filter((item) => item.key);
+  }
+  if (isRecord(value)) {
+    return Object.entries(value).map(([key, item]) => ({
+      key,
+      value: typeof item === "string" ? item : JSON.stringify(item),
+    }));
+  }
+  return [];
+}
+
+function envToObject(env: McpEnvVar[]): Record<string, string> {
+  return Object.fromEntries(env.map((item) => [item.key, item.value]));
+}
+
+// Headers accept either the array form ([{key,value}]) used internally or the
+// object form ({ "Authorization": "Bearer …" }) typical of mcp.json snippets.
+function headersFromUnknown(value: unknown): McpHeader[] {
+  if (!value) return [];
+  if (Array.isArray(value)) {
+    return value
+      .filter(isRecord)
+      .map((item) => ({ key: stringValue(item.key), value: stringValue(item.value) }))
+      .filter((item) => item.key);
+  }
+  if (isRecord(value)) {
+    return Object.entries(value).map(([key, item]) => ({
+      key,
+      value: typeof item === "string" ? item : JSON.stringify(item),
+    }));
+  }
+  return [];
+}
+
+function headersToObject(headers: McpHeader[]): Record<string, string> {
+  return Object.fromEntries(headers.map((item) => [item.key, item.value]));
+}
+
+function authFromUnknown(value: unknown): McpAuthConfig | null {
+  if (!isRecord(value)) return null;
+  const type = stringValue(value.type);
+  const token = stringValue(value.token);
+  const scopes = arrayOfStrings(value.scopes);
+  if (!type && !token && scopes.length === 0) return null;
+  return {
+    type: type || "bearer",
+    token: token || undefined,
+    scopes,
+  };
+}
+
+function authToJson(auth: McpAuthConfig): Record<string, unknown> | null {
+  const entry: Record<string, unknown> = {};
+  const type = auth.type?.trim();
+  if (type) entry.type = type;
+  const token = auth.token?.trim();
+  if (token) entry.token = token;
+  if (auth.scopes.length) entry.scopes = auth.scopes;
+  return Object.keys(entry).length ? entry : null;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function ApiKeyField({
+  label,
+  value,
+  placeholder,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  placeholder?: string;
+  onChange: (value: string) => void;
+}) {
+  const [revealed, setRevealed] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    if (!copied) return;
+    const id = window.setTimeout(() => setCopied(false), 1400);
+    return () => window.clearTimeout(id);
+  }, [copied]);
+
+  const handleCopy = useCallback(async () => {
+    if (!value) return;
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopied(true);
+    } catch {
+      // clipboard unavailable; ignore silently
+    }
+  }, [value]);
+
+  return (
+    <label className="settings-pane__tool-credential">
+      <span className="settings-pane__tool-credential-label">{label}</span>
+      <div className="settings-pane__tool-credential-field">
+        <input
+          type={revealed ? "text" : "password"}
+          value={value}
+          placeholder={placeholder}
+          autoComplete="off"
+          spellCheck={false}
+          onChange={(event) => onChange(event.target.value)}
+        />
+        <div className="settings-pane__tool-credential-actions">
+          <button
+            type="button"
+            className="settings-pane__icon-btn"
+            onClick={() => setRevealed((v) => !v)}
+            title={revealed ? "Hide key" : "Show key"}
+            aria-label={revealed ? "Hide key" : "Show key"}
+            disabled={!value}
+          >
+            <Icon
+              icon={revealed ? "solar:eye-closed-linear" : "solar:eye-linear"}
+              width={13}
+              height={13}
+            />
+          </button>
+          <button
+            type="button"
+            className="settings-pane__icon-btn"
+            onClick={handleCopy}
+            title={copied ? "Copied" : "Copy key"}
+            aria-label={copied ? "Copied" : "Copy key"}
+            disabled={!value}
+          >
+            <Icon
+              icon={
+                copied
+                  ? "solar:check-read-linear"
+                  : "solar:copy-linear"
+              }
+              width={13}
+              height={13}
+            />
+          </button>
+        </div>
+      </div>
+    </label>
+  );
+}
+
+function TerminalGlyph() {
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 14 14"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.3"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden
+    >
+      <rect x="1.5" y="2.5" width="11" height="9" rx="1.6" />
+      <path d="M4 6l1.6 1.3L4 8.6" />
+      <path d="M7.3 8.8h3" />
+    </svg>
+  );
+}
+
+function AsteriskGlyph() {
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 14 14"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.45"
+      strokeLinecap="round"
+      aria-hidden
+    >
+      <path d="M7 2.4v9.2" />
+      <path d="M3 4.7l8 4.6" />
+      <path d="M11 4.7 3 9.3" />
+    </svg>
+  );
+}
+
+function SwarmGlyph() {
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.6"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden
+    >
+      <circle cx="5" cy="5" r="2" />
+      <circle cx="12" cy="5" r="2" />
+      <circle cx="19" cy="5" r="2" />
+      <circle cx="12" cy="19" r="2" />
+      <path d="M5 7 L5 12 L19 12 L19 7" />
+      <path d="M12 7 L12 17" />
+    </svg>
+  );
+}
+
+function McpGlyph() {
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 180 180"
+      fill="none"
+      aria-hidden
+    >
+      <path
+        d="M18 84.8528L85.8822 16.9706C95.2548 7.59798 110.451 7.59798 119.823 16.9706C129.196 26.3431 129.196 41.5391 119.823 50.9117L68.5581 102.177"
+        stroke="currentColor"
+        strokeWidth="12"
+        strokeLinecap="round"
+      />
+      <path
+        d="M69.2652 101.47L119.823 50.9117C129.196 41.5391 144.392 41.5391 153.765 50.9117L154.118 51.2652C163.491 60.6378 163.491 75.8338 154.118 85.2063L92.7248 146.6C89.6006 149.724 89.6006 154.789 92.7248 157.913L105.331 170.52"
+        stroke="currentColor"
+        strokeWidth="12"
+        strokeLinecap="round"
+      />
+      <path
+        d="M102.853 33.9411L52.6482 84.1457C43.2756 93.5183 43.2756 108.714 52.6482 118.087C62.0208 127.459 77.2167 127.459 86.5893 118.087L136.794 67.8822"
+        stroke="currentColor"
+        strokeWidth="12"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+function SkillGlyph() {
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 14 14"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.45"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden
+    >
+      <path d="M4 2.5v4.2c0 1.5 1.2 2.7 2.7 2.7H11" />
+      <path d="M8.8 7.2 11 9.4l-2.2 2.2" />
+    </svg>
+  );
+}
+
+function BroomGlyph() {
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 14 14"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.3"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden
+    >
+      <path d="M11.5 2.5 L6.5 7.5" />
+      <path d="M4.5 6.5 L7.5 9.5" />
+      <path d="M3.8 7.6 L2 12" />
+      <path d="M5 8.7 L4.2 12.4" />
+      <path d="M6.2 9.8 L6.4 12.5" />
+      <path d="M7.3 10.5 L8.6 12.2" />
+    </svg>
+  );
+}
+
+function ToolGlyph({ name }: { name: string }) {
+  const canonicalName = canonicalToolName(name);
+  if (canonicalName === "bash" || canonicalName === "bash_input") {
+    return <TerminalGlyph />;
+  }
+  if (canonicalName === "glob" || canonicalName === "grep") {
+    return <AsteriskGlyph />;
+  }
+  if (canonicalName === "team_run" || canonicalName === "team_status" || canonicalName === "team_stop") {
+    return <SwarmGlyph />;
+  }
+  if (canonicalName === "load_mcp_tool") {
+    return <McpGlyph />;
+  }
+  if (canonicalName === "skill") {
+    return <SkillGlyph />;
+  }
+  if (canonicalName === "clean_context") {
+    return <BroomGlyph />;
+  }
+  const icon = TOOL_ICON[canonicalName] ?? "solar:tuning-2-linear";
+  return <Icon icon={icon} width={13} height={13} />;
+}
+
+const TOOL_LABEL: Record<string, string> = {
+  bash: "Shell",
+  bash_input: "Shell input",
+  read: "Read",
+  edit_file: "Edit file",
+  write_file: "Write file",
+  glob: "Glob",
+  grep: "Grep",
+  web_search: "Web search",
+  web_fetch: "Web fetch",
+  create_image: "Create image",
+  question: "Question",
+  todo_list: "To-do list",
+  load_mcp_tool: "Load MCP tool",
+  skill: "Load skill",
+  team_run: "Team run",
+  team_status: "Team status",
+  team_stop: "Team stop",
+  send_message: "Send message",
+  clean_context: "Clean context",
+  update_goal: "Update goal",
+  context_compaction: "Compact context",
+};
+
+const TOOL_ICON: Record<string, string> = {
+  read: "solar:document-text-linear",
+  edit_file: "solar:pen-2-linear",
+  write_file: "solar:file-text-linear",
+  web_search: "solar:magnifer-linear",
+  web_fetch: "solar:link-round-linear",
+  create_image: "solar:gallery-wide-linear",
+  question: "solar:question-circle-linear",
+  todo_list: "solar:checklist-linear",
+  send_message: "solar:chat-round-dots-linear",
+  update_goal: "solar:flag-2-linear",
+  context_compaction: "solar:archive-linear",
+};
+
+function labelForTool(tool: ToolConfig | string): string {
+  if (typeof tool !== "string") {
+    const displayName = tool.displayName?.trim();
+    if (displayName) return displayName;
+    return TOOL_LABEL[canonicalToolName(tool.name)] ?? humanizeToolName(tool.name);
+  }
+  const name = tool;
+  return TOOL_LABEL[canonicalToolName(name)] ?? humanizeToolName(name);
+}
+
+function humanizeToolName(name: string): string {
+  const spaced = name
+    .replace(/[_-]+/g, " ")
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!spaced) return name;
+  return spaced.charAt(0).toUpperCase() + spaced.slice(1).toLowerCase();
+}

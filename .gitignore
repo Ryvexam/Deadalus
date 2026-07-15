@@ -1,0 +1,78 @@
+# ======================================================================
+# Daedalus — Tauri (Rust) + React/TypeScript (Vite)
+# ======================================================================
+
+# ----- Rust / Cargo ---------------------------------------------------
+/target
+/src-tauri/target
+**/*.rs.bk
+*.pdb
+# Keep Cargo.lock committed (this is an application, not a library).
+
+# ----- Node / JavaScript ----------------------------------------------
+node_modules/
+.npm/
+.pnpm-store/
+.yarn/
+.eslintcache
+*.tsbuildinfo
+
+# ----- Build output ---------------------------------------------------
+/dist
+/build
+remote/dist/
+
+# ----- Vite -----------------------------------------------------------
+.vite/
+vite.config.ts.timestamp-*
+
+# ----- Tauri ----------------------------------------------------------
+# Bundled sidecar binaries are fetched/prepared at build time.
+/src-tauri/binaries/*
+!/src-tauri/binaries/.gitkeep
+# Tauri updater signing keys — NEVER commit private keys.
+/.tauri-keys/
+*.key
+
+# ----- Environment & secrets ------------------------------------------
+.env
+.env.*
+!.env.example
+*.pem
+*.p12
+*.keystore
+
+# ----- Logs & debug ---------------------------------------------------
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# ----- Daedalus runtime / local state ---------------------------------
+/.daedalus/
+/.history
+
+# ----- Editors & IDEs -------------------------------------------------
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# ----- OS cruft -------------------------------------------------------
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# ----- Scratch / local docs (not part of the project) -----------------
+/FEATURES.md
+/EDIT_FILE_HARNESS_COMPARISON.md
+/GLOB_HARNESS_COMPARISON.md
+/GREP_HARNESS_COMPARISON.md
+untitled.txt

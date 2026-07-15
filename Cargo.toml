@@ -1,0 +1,70 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/daedalus-core",
+    "crates/daedalus-anthropic",
+    "crates/daedalus-google",
+    "crates/daedalus-mimo",
+    "crates/daedalus-kimi",
+    "crates/daedalus-openai",
+    "crates/daedalus-openrouter",
+    "crates/daedalus-app",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.44"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT"
+
+[workspace.lints.clippy]
+too_many_arguments = "allow"
+
+[workspace.dependencies]
+daedalus-core = { path = "crates/daedalus-core" }
+daedalus-anthropic = { path = "crates/daedalus-anthropic" }
+daedalus-google = { path = "crates/daedalus-google" }
+daedalus-mimo = { path = "crates/daedalus-mimo" }
+daedalus-kimi = { path = "crates/daedalus-kimi" }
+daedalus-openai = { path = "crates/daedalus-openai" }
+daedalus-openrouter = { path = "crates/daedalus-openrouter" }
+daedalus-app = { path = "crates/daedalus-app" }
+
+tokio = { version = "1.40", features = ["full"] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+futures = "0.3"
+futures-util = "0.3"
+async-trait = "0.1"
+bytes = "1"
+eventsource-stream = "0.2"
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+flate2 = "1"
+regex = "1"
+
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+axum = { version = "0.8", default-features = false, features = ["json", "query", "http1", "tokio"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+directories = "5"
+uuid = { version = "1", features = ["v4", "fast-rng"] }
+notify = "6.1"
+rand = "0.9"
+sha2 = "0.10"
+ring = "0.17"
+tar = "0.4"
+url = "2.5"
+
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+similar = "2.6"
+base64 = "0.22"
+tauri = { version = "2.1", features = ["protocol-asset"] }
+tauri-build = { version = "2.1" }
+tauri-plugin-dialog = "2.0"
+tauri-plugin-updater = "2.0"
+walkdir = "2.5"
+zip = { version = "4.6", default-features = false, features = ["deflate-flate2"] }

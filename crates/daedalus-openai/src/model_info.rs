@@ -1,0 +1,134 @@
+use daedalus_core::{EffortMode, ModelCapabilities, ModelRef};
+
+pub const MODEL_ID: &str = "gpt-5.6-sol";
+pub const MODEL_WINDOW: u32 = 1_050_000;
+pub const MODEL_MAX_OUTPUT: u32 = 128_000;
+
+struct OpenAiModelInfo {
+    id: &'static str,
+    context_window: u32,
+    preferred_window: u32,
+    max_output_tokens: u32,
+    supports_images: bool,
+}
+
+const MODELS: &[OpenAiModelInfo] = &[
+    OpenAiModelInfo {
+        id: "gpt-5.6-sol",
+        context_window: 1_050_000,
+        preferred_window: 950_000,
+        max_output_tokens: 128_000,
+        supports_images: true,
+    },
+    OpenAiModelInfo {
+        id: "gpt-5.6-terra",
+        context_window: 1_050_000,
+        preferred_window: 950_000,
+        max_output_tokens: 128_000,
+        supports_images: true,
+    },
+    OpenAiModelInfo {
+        id: "gpt-5.6-luna",
+        context_window: 1_050_000,
+        preferred_window: 950_000,
+        max_output_tokens: 128_000,
+        supports_images: true,
+    },
+    OpenAiModelInfo {
+        id: "gpt-5.5",
+        context_window: 272_000,
+        preferred_window: 240_000,
+        max_output_tokens: 128_000,
+        supports_images: true,
+    },
+    OpenAiModelInfo {
+        id: "gpt-5.4",
+        context_window: 1_050_000,
+        preferred_window: 950_000,
+        max_output_tokens: 128_000,
+        supports_images: true,
+    },
+    OpenAiModelInfo {
+        id: "gpt-5.4-mini",
+        context_window: 400_000,
+        preferred_window: 360_000,
+        max_output_tokens: 128_000,
+        supports_images: true,
+    },
+    OpenAiModelInfo {
+        id: "gpt-5.3-codex",
+        context_window: 400_000,
+        preferred_window: 360_000,
+        max_output_tokens: 128_000,
+        supports_images: true,
+    },
+    OpenAiModelInfo {
+        id: "gpt-5.3-codex-spark",
+        context_window: 128_000,
+        preferred_window: 115_000,
+        max_output_tokens: 128_000,
+        supports_images: false,
+    },
+    OpenAiModelInfo {
+        id: "gpt-5.2",
+        context_window: 400_000,
+        preferred_window: 360_000,
+        max_output_tokens: 128_000,
+        supports_images: true,
+    },
+];
+
+fn model_info(model_id: &str) -> &'static OpenAiModelInfo {
+    MODELS
+        .iter()
+        .find(|info| info.id == model_id)
+        .unwrap_or(&MODELS[0])
+}
+
+/// Returns `true` when the model natively supports the `max` reasoning effort.
+/// Only the GPT-5.6 family (sol, terra, luna) exposes this tier; all older
+/// OpenAI models clamp `max` down to `xhigh` on the backend / frontend.
+pub fn supports_max_effort(model_id: &str) -> bool {
+    model_id == "gpt-5.6" || model_id.starts_with("gpt-5.6-")
+}
+
+pub fn capabilities(model: &ModelRef) -> ModelCapabilities {
+    let info = model_info(&model.name);
+    ModelCapabilities {
+        model: model.clone(),
+        context_window: info.context_window,
+        preferred_window: info.preferred_window,
+        max_output_tokens: info.max_output_tokens,
+        supports_thinking: true,
+        visible_thinking: true,
+        supports_tools: true,
+        supports_images: info.supports_images,
+        effort_mode: EffortMode::Tier,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use daedalus_core::ModelRef;
+
+    use super::{capabilities, supports_max_effort};
+
+    #[test]
+    fn gpt_5_6_models_use_expected_capabilities() {
+        for model_id in ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"] {
+            let caps = capabilities(&ModelRef::new("openai", model_id));
+            assert_eq!(caps.context_window, 1_050_000, "{model_id}");
+            assert_eq!(caps.preferred_window, 950_000, "{model_id}");
+            assert_eq!(caps.max_output_tokens, 128_000, "{model_id}");
+            assert!(caps.supports_images, "{model_id}");
+            assert!(supports_max_effort(model_id), "{model_id}");
+        }
+    }
+
+    #[test]
+    fn legacy_models_do_not_support_max_effort() {
+        for model_id in ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex", "gpt-5.2"] {
+            assert!(!supports_max_effort(model_id), "{model_id}");
+        }
+    }
+}
