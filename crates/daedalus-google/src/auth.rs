@@ -16,11 +16,10 @@ use daedalus_core::{AppError, Result};
 const GOOGLE_OAUTH_AUTHORIZE_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const GOOGLE_USER_INFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
-// Antigravity OAuth client (replaces the Gemini Code Assist defaults).
-// Source: https://github.com/NoeFabris/opencode-antigravity-auth
-const GOOGLE_CLIENT_ID: &str =
-    "REDACTED_GOOGLE_CLIENT_ID";
-const GOOGLE_CLIENT_SECRET: &str = "REDACTED_GOOGLE_CLIENT_SECRET";
+// Antigravity OAuth client configuration is supplied at runtime so credentials
+// never need to be committed to the repository.
+const GOOGLE_CLIENT_ID_ENV: &str = "DAEDALUS_GOOGLE_CLIENT_ID";
+const GOOGLE_CLIENT_SECRET_ENV: &str = "DAEDALUS_GOOGLE_CLIENT_SECRET";
 const GOOGLE_OAUTH_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs";
 const REFRESH_SKEW_MS: i64 = 60_000;
 
@@ -33,6 +32,15 @@ const REFRESH_SKEW_MS: i64 = 60_000;
 const CURRENT_AUTH_MIGRATION: u32 = 1;
 const AUTH_MIGRATION_FILE: &str = "google-auth-migrations.json";
 
+fn google_oauth_credentials() -> Result<(String, String)> {
+    let client_id = std::env::var(GOOGLE_CLIENT_ID_ENV).map_err(|_| {
+        AppError::Auth(format!("missing {GOOGLE_CLIENT_ID_ENV} environment variable"))
+    })?;
+    let client_secret = std::env::var(GOOGLE_CLIENT_SECRET_ENV).map_err(|_| {
+        AppError::Auth(format!("missing {GOOGLE_CLIENT_SECRET_ENV} environment variable"))
+    })?;
+    Ok((client_id, client_secret))
+}
 #[derive(Clone)]
 pub enum Credential {
     OAuth(Arc<Mutex<OAuthToken>>),
@@ -258,14 +266,15 @@ struct TokenResponse {
 }
 
 async fn refresh_token(http: &reqwest::Client, refresh_token: &str) -> Result<TokenResponse> {
+    let (client_id, client_secret) = google_oauth_credentials()?;
     let response = http
         .post(GOOGLE_OAUTH_TOKEN_URL)
         .header("content-type", "application/x-www-form-urlencoded")
         .header("accept", "application/json")
         .form(&[
             ("grant_type", "refresh_token"),
-            ("client_id", GOOGLE_CLIENT_ID),
-            ("client_secret", GOOGLE_CLIENT_SECRET),
+            ("client_id", client_id.as_str()),
+            ("client_secret", client_secret.as_str()),
             ("refresh_token", refresh_token),
         ])
         .send()
@@ -455,10 +464,11 @@ pub fn generate_pkce() -> PkceCodes {
 }
 
 pub fn oauth_authorize_url(redirect_uri: &str, pkce: &PkceCodes, state: &str) -> String {
+    let (client_id, _) = google_oauth_credentials().expect("Google OAuth credentials must be configured");
     let mut serializer = url::form_urlencoded::Serializer::new(String::new());
     serializer
         .append_pair("response_type", "code")
-        .append_pair("client_id", GOOGLE_CLIENT_ID)
+        .append_pair("client_id", &client_id)
         .append_pair("redirect_uri", redirect_uri)
         .append_pair("scope", GOOGLE_OAUTH_SCOPE)
         .append_pair("code_challenge", &pkce.code_challenge)
@@ -475,6 +485,7 @@ pub async fn exchange_oauth_code(
     redirect_uri: &str,
     pkce: &PkceCodes,
 ) -> Result<GoogleAuthStatus> {
+    let (client_id, client_secret) = google_oauth_credentials()?;
     let response = http
         .post(GOOGLE_OAUTH_TOKEN_URL)
         .header("content-type", "application/x-www-form-urlencoded")
@@ -483,8 +494,8 @@ pub async fn exchange_oauth_code(
             ("grant_type", "authorization_code"),
             ("code", code),
             ("redirect_uri", redirect_uri),
-            ("client_id", GOOGLE_CLIENT_ID),
-            ("client_secret", GOOGLE_CLIENT_SECRET),
+            ("client_id", client_id.as_str()),
+            ("client_secret", client_secret.as_str()),
             ("code_verifier", &pkce.code_verifier),
         ])
         .send()
